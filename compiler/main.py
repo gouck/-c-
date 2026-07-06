@@ -124,6 +124,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=False,
         help="Enable verbose output",
     )
+    parser.add_argument(
+        "--gen-tb",
+        action="store_true",
+        default=False,
+        help="Generate tb_project skeleton alongside c_project",
+    )
 
     args = parser.parse_args(argv)
 
@@ -159,6 +165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  Output dir  : {args.output_dir}")
     print(f"  Target      : {args.target}")
     print(f"  Verbose     : {args.verbose}")
+    print(f"  Gen TB      : {args.gen_tb}")
 
     from compiler.pipeline import CompilerPipeline
     pipeline = CompilerPipeline(
@@ -171,6 +178,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         c_files=c_files,
         project_mode=project_mode,
         merge_only=args.merge_only,
+        gen_tb=args.gen_tb,
     )
     pipeline.run()
 

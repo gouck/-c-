@@ -604,13 +604,50 @@ class CCodeGenerator:
         self._declared_vars |= all_var_decl_names
         self._declared_vars |= undeclared
 
-        # Step 7: generate body (VarDeclStmt → assignment-only if already declared)
+        # Step 7: generate body (VarDeclStmt -> assignment-only if already declared)
         if func.body is not None:
             for s in func.body.stmts:
                 lines.append(self._indent(self._gen_statement(s)))
 
-        # Step 8: [trace] append assignments from locals → g_trace_* globals
-        if self._trace_enabled and func.name == "switchX":
+        # Step 7b: [trace instrumentation] wrap simple assignments in TRACE_VAR
+        if func.name in ("parser", "switchX", "egress"):
+            import re as _re
+            _trace_targets = {n for n in (all_var_decl_names | undeclared | table_read_names)
+                             if n and not n.startswith("_")}
+            _trace_targets |= {n for n in table_read_names}
+            # Also trace cross-function globals: pr_*, pi_*, gi_*
+            for prefix in ("pr", "pi", "gi"):
+                for vn in list(all_var_decl_names) + list(undeclared):
+                    if vn.startswith(prefix):
+                        _trace_targets.add(vn)
+            # Known shared globals from 8m_globals_extern.h and table reads
+            _known_globals = (
+                "prMacDa", "prMacSa", "prExistVlan", "prVlanId", "prVlanPrior",
+                "prIsIpv4", "prIsIpv6", "prIsArp", "prIsLoopDetection",
+                "prIpDscp", "prLoopTtl", "prIpDa", "prIpSa",
+                "piDiscard", "piFwdBmp", "piFlooding", "piBrgHit",
+                "piBcast", "piMcast", "piPrior", "piAft", "piLrnDisable",
+                "piPortVid", "piSrcPort", "piDestPort",
+                "giVlanHit", "giVlanTagged", "giLrnHit", "giLrnNew",
+                "giLruLrn", "giTpid", "giPldOffset", "giFid",
+                "piOutNoVlan", "piVlanId", "piIsLoopDetect", "piLoopTtl")
+            for vn in _known_globals:
+                _trace_targets.add(vn)
+            for i in range(len(lines)):
+                line = lines[i]
+                stripped = line.strip()
+                if stripped.startswith("TRACE_VAR(") or "BITFIELD_SET" in stripped:
+                    continue
+                m2 = _re.match(r'\s*(\w+)\s*=\s*(.+);\s*$', stripped)
+                if m2:
+                    vname = m2.group(1)
+                    expr = m2.group(2).rstrip(';')
+                    if vname in _trace_targets and not vname.startswith("__"):
+                        indent = line[:len(line) - len(line.lstrip())]
+                        lines[i] = f"{indent}TRACE_VAR({vname}, {expr});"
+
+        # Step 8: [trace] append assignments from locals -> g_trace_* globals
+        if self._trace_enabled and func.name in ("switchX", "parser"):
             trace_names = sorted(all_var_decl_names | undeclared)
             # Store for pipeline to generate extern header
             self._trace_vars[func.name] = set(trace_names)

@@ -49,6 +49,7 @@ class CompilerPipeline:
         c_files: list = None,
         project_mode: bool = False,
         merge_only: bool = False,
+        gen_tb: bool = False,
     ) -> None:
         self.spec_path: str = spec_path
         self.reg_paths: list = reg_paths
@@ -58,6 +59,7 @@ class CompilerPipeline:
         self.c_files: list = c_files or [spec_path]
         self.project_mode: bool = project_mode
         self.merge_only: bool = merge_only
+        self.gen_tb: bool = gen_tb
 
         # 自动编号：output/ → output/001/, output/002/, ...
         os.makedirs(output_dir, exist_ok=True)
@@ -522,6 +524,9 @@ class CompilerPipeline:
             self._generate_project_output(reg_drv_headers, main_code)
             # generate trace files into c_project
             self._generate_trace_files(codegen, is_project=True)
+            # generate tb_project skeleton (--gen-tb switch)
+            if self.gen_tb:
+                self._generate_tb_project()
 
     # ------------------------------------------------------------------
     # 方案B: 多文件C工程输出
@@ -627,9 +632,15 @@ class CompilerPipeline:
             filtered_lines.append(l)
         preamble_lines = filtered_lines
         preamble_text = '\n'.join(preamble_lines)
-        for h_name in reg_drv_headers:
-            preamble_text = preamble_text.replace(f'#include "{h_name}"',
-                                                   f'#include "../include/{h_name}"')
+        if reg_drv_headers:
+            for h_name in reg_drv_headers:
+                preamble_text = preamble_text.replace(f'#include "{h_name}"',
+                                                       f'#include "../include/{h_name}"')
+        else:
+            # 单 reg 文件：将 reg_drv.h 映射到 reg_drv_tinyReg.h
+            preamble_text = preamble_text.replace(
+                '#include "reg_drv.h"',
+                '#include "../include/reg_drv_tinyReg.h"')
         common_path = os.path.join(src_dir, "8m_common.c")
         with open(common_path, "w", encoding="utf-8") as f:
             f.write(preamble_text + '\n')
@@ -647,8 +658,14 @@ class CompilerPipeline:
             elif re.match(r'\w+_entry_t\s+\w+\s*;', s):
                 extern_lines.append(s)
         if extern_lines:
+            # Determine which reg_drv headers to include
+            if reg_drv_headers:
+                reg_includes = "\n".join(f'#include "{h}"' for h in reg_drv_headers if h.endswith('.h'))
+            else:
+                reg_includes = '#include "reg_drv_tinyReg.h"'
             extern_h = ("#ifndef _8M_GLOBALS_EXTERN_H_\n#define _8M_GLOBALS_EXTERN_H_\n\n"
-                        "#include <stdint.h>\n\n"
+                        "#include <stdint.h>\n"
+                        f"{reg_includes}\n\n"
                         + '\n'.join(extern_lines) + "\n\n"
                         "#endif /* _8M_GLOBALS_EXTERN_H_ */\n")
             extern_path = os.path.join(inc_dir, "8m_globals_extern.h")
@@ -677,6 +694,7 @@ class CompilerPipeline:
             '#include "../include/reg_drv_tinyReg2.h"\n'
             '#include "../include/8m_runtime.h"\n'
             '#include "../include/8m_globals_extern.h"\n'
+            '#include "../include/trace_instr.h"\n'
             '#include <stdint.h>\n'
             '#include <string.h>\n'
             '\n'
@@ -733,16 +751,44 @@ class CompilerPipeline:
                     print(f"    {h_path} ({len(header)} bytes)")
                     print(f"    {c_path} ({len(source)} bytes)")
         else:
-            # 单 reg 文件 → 生成 reg_drv.h/.c 到 c_project
+            # 单 reg 文件 → 生成 reg_drv_common.h + reg_drv_tinyReg.h/.c 到 c_project
+            # (source files always include reg_drv_common.h + reg_drv_tinyReg.h)
+            common_macros = CRegDriverGenerator._gen_bitfield_macros()
+            common_h = "#ifndef _REG_DRV_COMMON_H_\n#define _REG_DRV_COMMON_H_\n\n"
+            common_h += "#include <stdint.h>\n\n"
+            common_h += "\n".join(common_macros) + "\n\n"
+            common_h += "#endif /* _REG_DRV_COMMON_H_ */\n"
+            common_path = os.path.join(inc_dir, "reg_drv_common.h")
+            with open(common_path, "w", encoding="utf-8") as f:
+                f.write(common_h)
+            if self.verbose:
+                print(f"    {common_path} ({len(common_h)} bytes)")
+
             drv_gen = CRegDriverGenerator(self.reg_map)
-            header = drv_gen.generate_header()
-            source = drv_gen.generate_source()
-            h_path = os.path.join(inc_dir, "reg_drv.h")
-            c_path = os.path.join(src_dir, "reg_drv.c")
+            header = drv_gen.generate_header(guard_suffix="tinyReg")
+            source = drv_gen.generate_source(header_name="tinyReg")
+            h_path = os.path.join(inc_dir, "reg_drv_tinyReg.h")
+            c_path = os.path.join(src_dir, "reg_drv_tinyReg.c")
             with open(h_path, "w", encoding="utf-8") as f:
                 f.write(header)
             with open(c_path, "w", encoding="utf-8") as f:
                 f.write(source)
+            if self.verbose:
+                print(f"    {h_path} ({len(header)} bytes)")
+                print(f"    {c_path} ({len(source)} bytes)")
+
+            # Also generate a dummy reg_drv_tinyReg2.h (empty, satisfies includes)
+            dummy_tinyreg2_h = (
+                "#ifndef _REG_DRV_TINYREG2_H_\n"
+                "#define _REG_DRV_TINYREG2_H_\n"
+                "/* No second register file provided — placeholder */\n"
+                "#endif /* _REG_DRV_TINYREG2_H_ */\n"
+            )
+            tr2_path = os.path.join(inc_dir, "reg_drv_tinyReg2.h")
+            with open(tr2_path, "w", encoding="utf-8") as f:
+                f.write(dummy_tinyreg2_h)
+            if self.verbose:
+                print(f"    {tr2_path} ({len(dummy_tinyreg2_h)} bytes) [placeholder]")
             if self.verbose:
                 print(f"    {h_path} ({len(header)} bytes)")
                 print(f"    {c_path} ({len(source)} bytes)")
@@ -784,12 +830,12 @@ tb: $(OBJS)
         # ── 6. 生成 switch_api_gen.c/.h（testbench 接口） ──
         self._generate_switch_api_files(proj_dir)
 
+        # ── 6b. 生成 trace_instr.h/.c（TRACE_VAR 插桩支持） ──
+        self._generate_trace_instr_files(proj_dir)
+
         print(f"\n  Multi-file C project generated: {proj_dir}")
         print(f"    include/  — header files (.h)")
         print(f"    src/      — source files (.c)")
-        print(f"  Build: cd {proj_dir} && make")
-
-        print(f"\n  Multi-file C project generated: {proj_dir}")
         print(f"  Build: cd {proj_dir} && make")
 
     # ------------------------------------------------------------------
@@ -860,6 +906,99 @@ tb: $(OBJS)
             print(f"    {cov_path} ({len(cov_bins)} bytes) [auto-generated coverage bins]")
 
     # ------------------------------------------------------------------
+    # Trace instrumentation files (TRACE_VAR macro support)
+    # ------------------------------------------------------------------
+
+    def _generate_trace_instr_files(self, proj_dir: str) -> None:
+        """Generate trace_instr.h and trace_instr.c for C-level instrumentation."""
+        inc_dir = os.path.join(proj_dir, "include")
+        src_dir = os.path.join(proj_dir, "src")
+
+        trace_h = """/* Auto-generated by 8m compiler -- TRACE_VAR instrumentation */
+#ifndef _TRACE_INSTR_H_
+#define _TRACE_INSTR_H_
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void tb_trace_record(const char *file, int line, const char *func,
+                             const char *name, uint64_t old_val, uint64_t new_val);
+extern int  tb_trace_count(void);
+extern const char* tb_trace_get_file(int idx);
+extern int  tb_trace_get_line(int idx);
+extern const char* tb_trace_get_func(int idx);
+extern const char* tb_trace_get_name(int idx);
+extern uint64_t tb_trace_get_old(int idx);
+extern uint64_t tb_trace_get_new(int idx);
+extern void tb_trace_clear(void);
+#define TRACE_VAR(var, new_val) do { \\
+    uint64_t _tr_old = (uint64_t)(var); \\
+    (var) = (new_val);                 \\
+    tb_trace_record(__FILE__, __LINE__, __func__, #var, _tr_old, (uint64_t)(var)); \\
+} while(0)
+#ifdef __cplusplus
+}
+#endif
+#endif /* _TRACE_INSTR_H_ */
+"""
+        trace_c = """/* Auto-generated by 8m compiler -- TRACE_VAR trace buffer */
+#include "trace_instr.h"
+#include <string.h>
+#define TRACE_BUF_SIZE 8192
+static struct {
+    const char *file; int line; const char *func;
+    const char *name; uint64_t old_val; uint64_t new_val;
+} _trace_buf[TRACE_BUF_SIZE];
+static int _trace_idx = 0;
+
+void tb_trace_record(const char *file, int line, const char *func,
+                      const char *name, uint64_t old_val, uint64_t new_val) {
+    if (_trace_idx >= TRACE_BUF_SIZE) return;
+    _trace_buf[_trace_idx].file = file;
+    _trace_buf[_trace_idx].line = line;
+    _trace_buf[_trace_idx].func = func;
+    _trace_buf[_trace_idx].name = name;
+    _trace_buf[_trace_idx].old_val = old_val;
+    _trace_buf[_trace_idx].new_val = new_val;
+    _trace_idx++;
+}
+int  tb_trace_count(void)           { return _trace_idx; }
+const char* tb_trace_get_file(int i) { return (i>=0&&i<_trace_idx) ? _trace_buf[i].file : ""; }
+int  tb_trace_get_line(int i)        { return (i>=0&&i<_trace_idx) ? _trace_buf[i].line : 0; }
+const char* tb_trace_get_func(int i) { return (i>=0&&i<_trace_idx) ? _trace_buf[i].func : ""; }
+const char* tb_trace_get_name(int i) { return (i>=0&&i<_trace_idx) ? _trace_buf[i].name : ""; }
+uint64_t tb_trace_get_old(int i)    { return (i>=0&&i<_trace_idx) ? _trace_buf[i].old_val : 0; }
+uint64_t tb_trace_get_new(int i)    { return (i>=0&&i<_trace_idx) ? _trace_buf[i].new_val : 0; }
+void tb_trace_clear(void)           { _trace_idx = 0; }
+"""
+        h_path = os.path.join(inc_dir, "trace_instr.h")
+        c_path = os.path.join(src_dir, "trace_instr.c")
+        with open(h_path, "w", encoding="utf-8") as f:
+            f.write(trace_h)
+        with open(c_path, "w", encoding="utf-8") as f:
+            f.write(trace_c)
+        if self.verbose:
+            print(f"    {h_path} ({len(trace_h)} bytes) [trace instrumentation]")
+            print(f"    {c_path} ({len(trace_c)} bytes) [trace instrumentation]")
+
+    # ------------------------------------------------------------------
+    # TB project skeleton generation
+    # ------------------------------------------------------------------
+
+    def _generate_tb_project(self) -> None:
+        """Generate tb_project directory skeleton when --gen-tb is set."""
+        from compiler.codegen.tb_project_gen import generate_tb_project
+
+        c_project_dir = os.path.join(self.output_dir, "c_project")
+        tb_dir = generate_tb_project(
+            run_dir=self.output_dir,
+            c_project_dir=c_project_dir,
+            verbose=self.verbose,
+        )
+        if self.verbose:
+            print(f"    TB project skeleton: {tb_dir}")
+
+    # ------------------------------------------------------------------
     # Trace support: export switchX internal variables
     # ------------------------------------------------------------------
 
@@ -888,7 +1027,7 @@ tb: $(OBJS)
         for fname, vnames in codegen._trace_vars.items():
             if fname == "_widths":
                 continue
-            if fname == "switchX":  # only export switchX internals
+            if fname in ("switchX", "parser"):  # export switchX + parser internals
                 all_trace_vars |= vnames
 
         if not all_trace_vars:

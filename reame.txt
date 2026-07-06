@@ -58,3 +58,5 @@ gcc -shared -fPIC -o libswitch_dut.so c_api/switch_api.c ../output/010/c_project
 python tests/verify.py
 
 start coverage_report.html
+
+python -m compiler.main --project source\text source\tinyReg.txt source\tinyReg2.txt --gen-tb -o output

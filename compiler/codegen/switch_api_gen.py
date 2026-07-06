@@ -115,6 +115,7 @@ def _generate_source(reg_map, trace_idx_names: List[str],
         seen_headers.add("reg_drv_tinyReg2.h")
         for h in sorted(seen_headers):
             lines.append(f'#include "{h}"')
+    lines.append('#include "8m_globals_extern.h"')
     lines.append('#include "8m_trace_extern.h"')
     lines.append('#include <string.h>')
     lines.append('')
@@ -185,16 +186,6 @@ def _generate_source(reg_map, trace_idx_names: List[str],
             lines.append(
                 f"void switch_set_{name}_{fld.name}(int v) {{ {name}.{fld.name} = v & {mask_str}; }}")
         lines.append("")
-
-    # ── Special: Ds1qPriorMap / DsDscpPriorMap (from tinyReg2) ──
-    lines.append("/* -- Ds1qPriorMap_mem[8] -- */")
-    lines.append("int switch_Ds1qPriorMap_prior(int idx) { return DS1QPRIORMAP_OK(idx) ? (int)Ds1qPriorMap_mem[idx].prior : 0; }")
-    lines.append("void switch_set_Ds1qPriorMap_prior(int idx, int v) { if (DS1QPRIORMAP_OK(idx)) Ds1qPriorMap_mem[idx].prior = v & 3; }")
-    lines.append("")
-    lines.append("/* -- DsDscpPriorMap_mem[64] -- */")
-    lines.append("int switch_DsDscpPriorMap_prior(int idx) { return DSDSCPPRIORMAP_OK(idx) ? (int)DsDscpPriorMap_mem[idx].prior : 0; }")
-    lines.append("void switch_set_DsDscpPriorMap_prior(int idx, int v) { if (DSDSCPPRIORMAP_OK(idx)) DsDscpPriorMap_mem[idx].prior = v & 3; }")
-    lines.append("")
 
     return "\n".join(lines)
 

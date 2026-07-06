@@ -220,7 +220,7 @@ void switchX() {
 		piVlanPrior[1:0] = Ds1qPriorMap.prior[1:0];
 		piUntagFlag[15:0] = { 6'b111111, DsVlan.untagFlag[9:0]};
 		piVlanMirror = DsVlan.mirrorEn;
-		piEgressFilter = DsVlan.egrssFilter;
+		piEgressFilter = DsVlan.egressFilter;
 		piLeakyUcast = DsVlan.leakyUcast;
 		piLeakyMcast = DsVlan.leakyMcast;
 		piLeakyBcast = DsVlan.leakyBcast;
@@ -389,16 +389,16 @@ void switchX() {
 		piPrior = piIpAddrPrior;
 	} else {
 		if( ( PriorAssignCtl.portWeight[1:0] == PriorAssignCtl.vlanWeight[1:0] )
-		&& ( PriorAssignCtl.portWeight == PriorAssignCtl.dscpWeight[1:0] ) ) {
+		&& ( PriorAssignCtl.portWeight == PriorAssignCtl.DscpWeight[1:0] ) ) {
 			piPrior = Max( piPortPrior,  piVlanPrior, piDscpPrior );
 		} else {
 			// find the weightest priority
 			giVlanPriorAssigne = 0; giDscpPriorAssign = 0;
-			if( PriorAssignCtl.vlanWeight[1:0] >= PriorAssignCtl.portWeight[1:0] && PriorAssignCtl.vlanWeight[1:0] >= PriorAssignCtl.dscpWeight[1:0] ) {
+			if( PriorAssignCtl.vlanWeight[1:0] >= PriorAssignCtl.portWeight[1:0] && PriorAssignCtl.vlanWeight[1:0] >= PriorAssignCtl.DscpWeight[1:0] ) {
 				giVlanPriorAssigne = 1;
 				giPriorWeight = PriorAssignCtl.vlanWeight;
-			} else if( PriorAssignCtl.dscpWeight[1:0] >= PriorAssignCtl.portWeight[1:0] && PriorAssignCtl.dscpWeight[1:0] >= PriorAssignCtl.vlanWeight[1:0] ) {
-				giPriorWeight = PriorAssignCtl.dscpWeight;
+			} else if( PriorAssignCtl.DscpWeight[1:0] >= PriorAssignCtl.portWeight[1:0] && PriorAssignCtl.DscpWeight[1:0] >= PriorAssignCtl.vlanWeight[1:0] ) {
+				giPriorWeight = PriorAssignCtl.DscpWeight;
 				giDscpPriorAssign = 1;
 			}
 			// Does it exist equalization weight
@@ -406,12 +406,12 @@ void switchX() {
 				piPrior = piVlanPrior;
 				if( PriorAssignCtl.vlanWeight == PriorAssignCtl.portWeight ) {
 					piPrior = piVlanPrior >= piPortPrior ? piVlanPrior : piPortPrior;
-				} else if ( PriorAssignCtl.vlanWeight == PriorAssignCtl.dscpWeight ) {
+				} else if ( PriorAssignCtl.vlanWeight == PriorAssignCtl.DscpWeight ) {
 					piPrior = piVlanPrio >= piDscpPrior ? piVlanPrior : piDscpPrior;
 				}
 			} else if( giDscpPriorAssign ){
 				piPrior = piDscpPrior;
-				if( PriorAssignCtl.dscpWeight == PriorAssignCtl.portWeight ) {
+				if( PriorAssignCtl.DscpWeight == PriorAssignCtl.portWeight ) {
 					piPrior = piDscpPrior >= piPortPrior ? piDscpPrior : piPortPrior;
 				} else if ( PriorAssignCtl.DscpWeight == PriorAssignCtl.vlanWeight ) {
 					piPrior = piDscpPrio >= piVlanPrior ? piDscpPrior : piVlanPrior ;
@@ -420,7 +420,7 @@ void switchX() {
 				piPrior = piPortPrior;
 				if( PriorAssignCtl.portWeight == PriorAssignCtl.vlanWeight ) {
 					piPrior = piPortPrior >= piVlanPrior ? piPortPrior : piVlanPrior;
-				} else if( PriorAssignCtl.portWeight == PriorAssignCtl.dscpWeight ) {
+			} else if ( PriorAssignCtl.portWeight == PriorAssignCtl.DscpWeight ) {
 					piPrior = piPortPrior >= piDscpPrior ? piPortPrior: piDscpPrior;
 				}
 			}
