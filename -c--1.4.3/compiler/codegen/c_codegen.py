@@ -123,10 +123,12 @@ class CCodeGenerator:
     """从8m AST生成可编译的C99代码"""
 
     def __init__(self, ast: TranslationUnit, symbol_table: SymbolTable,
-                 syntax_features: Optional[Dict[str, bool]] = None) -> None:
+                 syntax_features: Optional[Dict[str, bool]] = None,
+                 drv_header: str = "reg_drv.h") -> None:
         self.ast = ast
         self.symtab = symbol_table
         self.syntax_features: Dict[str, bool] = syntax_features or {}
+        self.drv_header: str = drv_header
         self._indent_level: int = 0
         # per-process state tracking for nested-while FSMs
         self._process_vars: Dict[str, str] = {}
@@ -332,15 +334,24 @@ class CCodeGenerator:
         for proc in self.ast.model.processes:
             scan_stmt(proc)
 
-    def generate(self) -> str:
-        """Return the complete .c file as a string."""
+    def generate(self, reg_drv_includes: "Optional[List[str]]" = None) -> str:
+        """Return the complete .c file as a string.
+        
+        Args:
+            reg_drv_includes: If provided, use these header names instead of
+                              the default drv_header. Used for split-reg mode.
+        """
         # Pre-scan to collect variable bit-widths before code generation
         self._pre_scan_var_widths()
 
         buf: List[str] = []
 
         # headers
-        buf.append('#include "reg_drv.h"')
+        if reg_drv_includes:
+            for h in reg_drv_includes:
+                buf.append(f'#include "{h}"')
+        else:
+            buf.append(f'#include "{self.drv_header}"')
         buf.append("#include <stdint.h>")
         buf.append("#include <string.h>")
         buf.append("")

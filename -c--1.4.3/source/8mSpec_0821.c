@@ -36,6 +36,9 @@ process forward() {
 	// Enqueue waiting for being scheduled.
 }
 
+
+
+
 process bitConcatSyntaxCheck() {
 	testa[5:0] =  (PI.SS1[7:0] == 8'd58) ? 6'h01 : 6'h02;
 	testb[5:0] = 6'h02;
@@ -539,4 +542,33 @@ void egress() {
 			}
 		}
 	}
+}
+
+/*
+** Wide concat test — verify >64 bit (176-bit) concat codegen
+** TcamAclQosMacKey[175:0] = { tableId2[2:0], 1'h0, stpState[1:0], vlanId[11:0],
+**                             aclLabel[5:0], ctag[15:0], macSa[47:0],
+**                             tableId2[2:0], 2'b0, keyPortBmp[7:0],
+**                             cos[2:0], l2SubType[7:0], l2HdrProtocol[15:0], macDa[47:0] }
+** Total = 3+1+2+12+6+16+48+3+2+8+3+8+16+48 = 176 bits
+*/
+process wideConcatTest() {
+	wcTableId2[2:0]   = 3'd5;
+	wcStpState[1:0]   = 2'd2;
+	wcVlanId[11:0]     = 12'd100;
+	wcAclLabel[5:0]    = 6'd10;
+	wcCtag[15:0]       = 16'd2000;
+	wcMacSa[47:0]      = 48'h000A_BBCC_DDEE;
+	wcKeyPortBmp[7:0]  = 8'h55;
+	wcCos[2:0]         = 3'd7;
+	wcL2SubType[7:0]   = 8'h88;
+	wcL2HdrProto[15:0] = 16'h0800;
+	wcMacDa[47:0]      = 48'hFFFF_EEEE_DDDD;
+
+	TcamAclQosMacKey[175:0] = {
+		wcTableId2[2:0], 1'h0, wcStpState[1:0], wcVlanId[11:0],
+		wcAclLabel[5:0], wcCtag[15:0], wcMacSa[47:0],
+		wcTableId2[2:0], 2'b0, wcKeyPortBmp[7:0],
+		wcCos[2:0], wcL2SubType[7:0], wcL2HdrProto[15:0], wcMacDa[47:0]
+	};
 }
