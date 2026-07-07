@@ -1,0 +1,5 @@
+名称: bit_concat
+类型: syntax_feature
+语法: lhs[hi:lo] = { expr[hi:lo], N'b..., N'h..., ... };
+启用: true
+描述: 支持 Verilog 风格 bit 拼接、位切片、指定位宽二进制/十六进制常量
