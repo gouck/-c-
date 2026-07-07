@@ -59,6 +59,8 @@ def _decode_to_addr(pattern: str) -> int:
     then parses as binary → int (hex).
     """
     s = pattern.strip()
+    if not s:
+        return 0
     # Remove Verilog-style width prefix  e.g. "16'b"
     if "'b" in s:
         _, _, s = s.partition("'b")
@@ -438,6 +440,7 @@ class CRegDriverGenerator:
         buf.append(f"#define {guard}")
         buf.append("")
         buf.append("#include <stdint.h>")
+        buf.append('#include "reg_drv_common.h"')
         buf.append("")
 
         # -- address macros --
@@ -473,14 +476,14 @@ class CRegDriverGenerator:
         Args:
             header_name: If non-empty, used as the #include target instead
                          of the default "reg_drv.h".  Used in split-reg mode.
-                         e.g. "tinyReg" → #include "reg_drv_tinyReg.h"
+                         e.g. "tinyReg" → #include "tinyReg_reg_drv.h"
 
         Returns:
             A string containing the complete C source file.
         """
         buf: List[str] = []
 
-        inc = f'"reg_drv_{header_name}.h"' if header_name else '"reg_drv.h"'
+        inc = f'"{header_name}_reg_drv.h"' if header_name else '"reg_drv.h"'
         buf.append(f"#include {inc}")
         buf.append("")
 

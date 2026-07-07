@@ -148,7 +148,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             for cf in c_files:
                 print(f"    C: {cf}")
     else:
-        h_files, c_files = [], [args.spec_file]
+        # 单文件模式：自动查找同名 .h 文件
+        spec_base = os.path.splitext(args.spec_file)[0]
+        auto_h = spec_base + ".h"
+        if os.path.isfile(auto_h):
+            h_files = [auto_h]
+            if args.verbose:
+                print(f"    Auto-detected .h: {auto_h}")
+        else:
+            h_files = []
+        c_files = [args.spec_file]
         print(f"  Mode         : single file")
         print(f"  Spec file    : {args.spec_file}")
 

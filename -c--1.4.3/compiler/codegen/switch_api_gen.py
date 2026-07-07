@@ -116,12 +116,12 @@ def _generate_source(reg_map, trace_idx_names: List[str],
         seen_headers = set()
         for mt in reg_map.mem_tables:
             if hasattr(mt, 'source_file'):
-                seen_headers.add(f"reg_drv_{mt.source_file}.h")
+                seen_headers.add(f"{mt.source_file}_reg_drv.h")
         for reg in reg_map.registers:
             if hasattr(reg, 'source_file'):
-                seen_headers.add(f"reg_drv_{reg.source_file}.h")
+                seen_headers.add(f"{reg.source_file}_reg_drv.h")
         if not seen_headers:
-            seen_headers.add("reg_drv_tinyReg.h")
+            seen_headers.add("tinyReg_reg_drv.h")
         for h in sorted(seen_headers):
             lines.append(f'#include "{h}"')
     lines.append('#include "8m_globals_extern.h"')

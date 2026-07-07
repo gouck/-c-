@@ -29,6 +29,52 @@ from compiler.codegen.switch_api_gen import generate as generate_switch_api
 from compiler.codegen.switch_api_gen import generate_coverage_bins
 
 
+# ======================================================================
+# 命名工具函数
+# ======================================================================
+
+def _file_basename(path: str) -> str:
+    """Extract basename without extension, with non-alphanumeric chars → '_'."""
+    import re
+    name = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r'[^a-zA-Z0-9_]', '_', name)
+
+
+def _reg_drv_h_name(reg_path: str) -> str:
+    """reg driver header name: tinyReg_reg_drv.h"""
+    return f"{_file_basename(reg_path)}_reg_drv.h"
+
+
+def _reg_drv_c_name(reg_path: str) -> str:
+    """reg driver source name: tinyReg_reg_drv.c"""
+    return f"{_file_basename(reg_path)}_reg_drv.c"
+
+
+def _spec_out_name(spec_path: str) -> str:
+    """spec output basename: 8mSpec_0821.c"""
+    return os.path.basename(spec_path)
+
+
+def _h_out_name(h_path: str) -> str:
+    """header output basename: 8mSpec_0821.h (no 8m_ prefix)"""
+    return os.path.basename(h_path)
+
+
+def _include_guard(name: str) -> str:
+    """Generate include guard from filename. Digit-starting names get MOD_ prefix."""
+    import re
+    stem = os.path.splitext(os.path.basename(name))[0]
+    stem = re.sub(r'[^a-zA-Z0-9_]', '_', stem).upper()
+    if stem and stem[0].isdigit():
+        stem = 'MOD_' + stem
+    return stem + '_H'
+
+
+def _reg_drv_guard(reg_path: str) -> str:
+    """reg driver include guard: TINYREG_REG_DRV_H"""
+    return _file_basename(reg_path).upper() + '_REG_DRV_H'
+
+
 class CompilerPipeline:
     """
     Orchestrates the end-to-end compilation flow.
@@ -144,13 +190,14 @@ class CompilerPipeline:
         self._spec_file_contents: Dict[str, str] = {}  # 文件名 → 文本
         self._spec_token_map: Dict[str, list] = {}     # 文件名 → token列表
 
-        # 合并所有 .c 文件用于统一解析（.h 文件由符号分析阶段处理）
+        # 合并所有文件：.h 先于 .c，确保 struct/global 声明在前
         all_texts: list = []
         for hf in self.h_files:
             with open(hf, "r", encoding="utf-8") as f:
                 text = f.read()
             self._spec_file_contents[os.path.basename(hf)] = text
-            # .h 不加入合并解析文本，仅存储供符号分析和输出生成使用
+            # .h 加入合并解析文本（先于 .c），使 struct/global 进入 AST
+            all_texts.append(f"/* @8m-file: {os.path.basename(hf)} */\n{text}")
         for cf in self.c_files:
             with open(cf, "r", encoding="utf-8") as f:
                 text = f.read()
@@ -460,9 +507,10 @@ class CompilerPipeline:
             reg_drv_headers.append("reg_drv_common.h")
 
             for i, reg_map in enumerate(self._individual_reg_maps):
-                fname = os.path.splitext(os.path.basename(self.reg_paths[i]))[0] if i < len(self.reg_paths) else f"reg_{i}"
-                h_name = f"reg_drv_{fname}.h"
-                c_name = f"reg_drv_{fname}.c"
+                rp = self.reg_paths[i] if i < len(self.reg_paths) else None
+                fname = _file_basename(rp) if rp else f"reg_{i}"
+                h_name = _reg_drv_h_name(rp) if rp else f"reg_drv_{fname}.h"
+                c_name = _reg_drv_c_name(rp) if rp else f"reg_drv_{fname}.c"
                 reg_drv_headers.append(h_name)
 
                 # 非工程模式(或merge-only) → 在 output/ 下也生成一份
@@ -492,12 +540,13 @@ class CompilerPipeline:
                 print(f"    (output.c includes {len(reg_drv_headers)} files directly)")
         else:
             # 单 reg 文件：使用实际 basename 动态命名
-            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
+            rp = self.reg_paths[0] if self.reg_paths else None
             drv_gen = CRegDriverGenerator(self.reg_map)
-            header = drv_gen.generate_header(guard_suffix=reg_stem)
-            source = drv_gen.generate_source(header_name=reg_stem)
-            h_name = f"reg_drv_{reg_stem}.h"
-            c_name = f"reg_drv_{reg_stem}.c"
+            guard_suf = _file_basename(rp) if rp else "tinyReg"
+            header = drv_gen.generate_header(guard_suffix=guard_suf)
+            source = drv_gen.generate_source(header_name=guard_suf)
+            h_name = _reg_drv_h_name(rp) if rp else "tinyReg_reg_drv.h"
+            c_name = _reg_drv_c_name(rp) if rp else "tinyReg_reg_drv.c"
             h_path = os.path.join(self.output_dir, h_name)
             c_path = os.path.join(self.output_dir, c_name)
             with open(h_path, "w", encoding="utf-8") as f:
@@ -528,7 +577,8 @@ class CompilerPipeline:
                                      syntax_features=self.syntax_features)
             codegen._trace_enabled = True
             main_code = codegen.generate(reg_drv_includes=reg_drv_headers if reg_drv_headers else None)
-            out_path = os.path.join(self.output_dir, "output.c")
+            spec_out = os.path.basename(self.spec_path) if not self.project_mode else _file_basename(self.c_files[0]) + ".c"
+            out_path = os.path.join(self.output_dir, spec_out)
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(main_code)
             if self.verbose:
@@ -593,9 +643,9 @@ class CompilerPipeline:
         # 1b. 用户 .h 文件
         for hf in self.h_files:
             hf_name = os.path.basename(hf)
-            out_name = f"8m_{hf_name}"
+            out_name = _h_out_name(hf)
             out_path = os.path.join(inc_dir, out_name)
-            guard = f"_8M_{hf_name.upper().replace('.', '_')}_"
+            guard = _include_guard(out_name)
 
             text = self._spec_file_contents.get(hf_name, "")
             c_text = self._dsl_h_to_c_h(text, guard, hf_name)
@@ -666,12 +716,14 @@ class CompilerPipeline:
                 preamble_text = preamble_text.replace(f'#include "{h_name}"',
                                                        f'#include "../include/{h_name}"')
         else:
-            # 单 reg 文件：动态映射 reg_drv.h → reg_drv_<basename>.h
-            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
+            # 单 reg 文件：映射到实际 reg driver header
+            rp0 = self.reg_paths[0] if self.reg_paths else None
+            reg_h_name = _reg_drv_h_name(rp0) if rp0 else "tinyReg_reg_drv.h"
             preamble_text = preamble_text.replace(
                 '#include "reg_drv.h"',
-                f'#include "../include/reg_drv_{reg_stem}.h"')
-        common_path = os.path.join(src_dir, "8m_common.c")
+                f'#include "../include/{reg_h_name}"')
+        common_name = _file_basename(self.c_files[0]) + "_common.c" if self.c_files else "common.c"
+        common_path = os.path.join(src_dir, common_name)
         with open(common_path, "w", encoding="utf-8") as f:
             f.write(preamble_text + '\n')
         if self.verbose:
@@ -692,8 +744,8 @@ class CompilerPipeline:
         if reg_drv_headers:
             reg_includes = "\n".join(f'#include "{h}"' for h in reg_drv_headers if h.endswith('.h'))
         else:
-            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
-            reg_includes = f'#include "reg_drv_{reg_stem}.h"'
+            rp0 = self.reg_paths[0] if self.reg_paths else None
+            reg_includes = f'#include "{_reg_drv_h_name(rp0)}"' if rp0 else '#include "tinyReg_reg_drv.h"'
         extern_h = ("#ifndef _8M_GLOBALS_EXTERN_H_\n#define _8M_GLOBALS_EXTERN_H_\n\n"
                     "#include <stdint.h>\n"
                     f"{reg_includes}\n\n"
@@ -721,7 +773,7 @@ class CompilerPipeline:
                     m = re.match(r'/\* @8m-file:\s*(\S+)\s*\*/', l)
                     if m:
                         base = os.path.splitext(m.group(1))[0]
-                        current_file = f"8m_{base}.c"
+                        current_file = f"{base}.c"
                         if current_file not in file_chunks:
                             file_chunks[current_file] = []
                         continue
@@ -732,7 +784,7 @@ class CompilerPipeline:
                 if self.c_files:
                     first_cf = os.path.basename(self.c_files[0])
                     first_base = os.path.splitext(first_cf)[0]
-                    current_file = f"8m_{first_base}.c"
+                    current_file = f"{first_base}.c"
                     file_chunks[current_file] = list(code_lines)
 
         # 构建动态 base_includes（根据实际 reg 文件）
@@ -743,8 +795,8 @@ class CompilerPipeline:
                     reg_include_lines.append(f'#include "../include/{h}"')
         else:
             # 单 reg 文件：使用实际 basename
-            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
-            reg_include_lines.append(f'#include "../include/reg_drv_{reg_stem}.h"')
+            rp0 = self.reg_paths[0] if self.reg_paths else None
+            reg_include_lines.append(f'#include "../include/{_reg_drv_h_name(rp0)}"' if rp0 else '#include "../include/tinyReg_reg_drv.h"')
 
         base_includes = (
             '#include "../include/reg_drv_common.h"\n'
@@ -792,12 +844,13 @@ class CompilerPipeline:
                 print(f"    {common_path} ({len(common_h)} bytes)")
 
             for i, reg_map in enumerate(self._individual_reg_maps):
-                fname = os.path.splitext(os.path.basename(self.reg_paths[i]))[0] if i < len(self.reg_paths) else f"reg_{i}"
+                rp = self.reg_paths[i] if i < len(self.reg_paths) else None
                 drv_gen = CRegDriverGenerator(reg_map)
-                header = drv_gen.generate_header(guard_suffix=fname)
-                source = drv_gen.generate_source(header_name=fname)
-                h_name = f"reg_drv_{fname}.h"
-                c_name = f"reg_drv_{fname}.c"
+                guard_suf = _file_basename(rp) if rp else f"reg_{i}"
+                header = drv_gen.generate_header(guard_suffix=guard_suf)
+                source = drv_gen.generate_source(header_name=guard_suf)
+                h_name = _reg_drv_h_name(rp) if rp else f"reg_{i}_reg_drv.h"
+                c_name = _reg_drv_c_name(rp) if rp else f"reg_{i}_reg_drv.c"
                 h_path = os.path.join(inc_dir, h_name)
                 c_path = os.path.join(src_dir, c_name)
                 with open(h_path, "w", encoding="utf-8") as f:
@@ -822,11 +875,13 @@ class CompilerPipeline:
             if self.verbose:
                 print(f"    {common_path} ({len(common_h)} bytes)")
 
+            rp0 = self.reg_paths[0] if self.reg_paths else None
+            guard_suf = _file_basename(rp0) if rp0 else "tinyReg"
             drv_gen = CRegDriverGenerator(self.reg_map)
-            header = drv_gen.generate_header(guard_suffix=reg_stem)
-            source = drv_gen.generate_source(header_name=reg_stem)
-            h_name = f"reg_drv_{reg_stem}.h"
-            c_name = f"reg_drv_{reg_stem}.c"
+            header = drv_gen.generate_header(guard_suffix=guard_suf)
+            source = drv_gen.generate_source(header_name=guard_suf)
+            h_name = _reg_drv_h_name(rp0) if rp0 else "tinyReg_reg_drv.h"
+            c_name = _reg_drv_c_name(rp0) if rp0 else "tinyReg_reg_drv.c"
             h_path = os.path.join(inc_dir, h_name)
             c_path = os.path.join(src_dir, c_name)
             with open(h_path, "w", encoding="utf-8") as f:
@@ -1179,13 +1234,15 @@ static inline uint64_t _concat_range(uint32_t s, uint32_t e) {
 
         # 翻译 DSL 类型到 C 类型
         type_map = {
-            'uint2': 'uint8_t', 'uint3': 'uint8_t', 'uint4': 'uint8_t', 'uint8': 'uint8_t',
+            'uint2': 'uint8_t', 'uint3': 'uint8_t', 'uint4': 'uint8_t',
+            'uint6': 'uint8_t', 'uint8': 'uint8_t',
             'uint12': 'uint16_t', 'uint16': 'uint16_t',
             'uint48': 'uint64_t', 'uint32': 'uint32_t',
             'bool': 'uint8_t',
         }
 
         in_struct = False
+        struct_name = ""
         for line in text.split('\n'):
             stripped = line.strip()
             if stripped.startswith('/*') or stripped.startswith('**') or stripped.startswith('//'):
@@ -1195,10 +1252,19 @@ static inline uint64_t _concat_range(uint32_t s, uint32_t e) {
                 lines.append(line)
                 continue
 
-            if stripped.startswith('struct'):
+            # Convert 'struct Xxx {' → 'typedef struct {'
+            m_struct = re.match(r'\s*struct\s+(\w+)\s*\{?\s*$', stripped)
+            if m_struct:
                 in_struct = True
-            if in_struct and '}' in stripped:
+                struct_name = m_struct.group(1)
+                lines.append(f"typedef struct {{")
+                continue
+            
+            # Convert closing '}' → '} Xxx_t;'
+            if in_struct and stripped == '}':
                 in_struct = False
+                lines.append(f"}} {struct_name}_t;")
+                continue
 
             translated = line
             for dsl_t, c_t in type_map.items():

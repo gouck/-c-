@@ -445,8 +445,8 @@ class CompilerGUI:
         files_info = [f"输出目录: {out_dir}"]
 
         # 列出输出文件
-        for name in ["reg_drv.h", "reg_drv.c", "output.c",
-                     "reg_drv_common.h", "reg_drv_tinyReg.h", "reg_drv_tinyReg2.h"]:
+        for name in ["output.c", "reg_drv.h", "reg_drv.c",
+                     "reg_drv_common.h"]:
             fpath = os.path.join(out_dir, name)
             if os.path.isfile(fpath):
                 size = os.path.getsize(fpath)

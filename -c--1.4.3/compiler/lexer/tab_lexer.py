@@ -187,9 +187,16 @@ class TabLexer:
                             current_register = reg
                             break
                     if current_register is None:
-                        # If we can't match, create a 占位 note
-                        # (should not happen with well-formed input)
-                        current_register = None
+                        # Register not found in list → create on-the-fly
+                        current_register = {
+                            "name": reg_name,
+                            "full_name": reg_name,
+                            "words": 1,
+                            "decode_pattern": "",
+                            "description": reg_name + " register",
+                            "fields": [],
+                        }
+                        result["registers"].append(current_register)
                     section = "reg_fields"
                     idx += 1
                     continue
@@ -198,10 +205,21 @@ class TabLexer:
                     parts = line.split("\t")
                     reg_name = parts[-1].strip() if len(parts) > 1 else ""
                     # Try to match to an existing register
+                    current_register = None
                     for reg in result["registers"]:
                         if reg["name"] == reg_name:
                             current_register = reg
                             break
+                    if current_register is None:
+                        current_register = {
+                            "name": reg_name,
+                            "full_name": reg_name,
+                            "words": 1,
+                            "decode_pattern": "",
+                            "description": reg_name + " register",
+                            "fields": [],
+                        }
+                        result["registers"].append(current_register)
                     section = "reg_fields"
                     idx += 1
                     continue

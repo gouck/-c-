@@ -147,6 +147,55 @@ class CCodeGenerator:
         self._var_widths: Dict[str, int] = {}
         # Track table way bits: table_name → number of bits for the way index
         self._table_way_bits: Dict[str, int] = {}
+        # Cache: variable name → C type (populated from structs + reg_map)
+        self._var_type_cache: Dict[str, str] = {}
+        self._build_var_type_cache()
+
+    def _build_var_type_cache(self) -> None:
+        """Pre-build a cache mapping variable names to their C types.
+        Sources: TranslationUnit.structs, symbol table registers/tables.
+        """
+        # From DSL structs: PI → PI_t, CtlAclQosLookup → CtlAclQosLookup_t
+        if hasattr(self.ast, 'structs') and self.ast.structs:
+            for sdef in self.ast.structs:
+                self._var_type_cache[sdef.name] = f"{sdef.name}_t"
+
+        # From reg_map mem_tables: DsMac → DsMac_entry_t
+        if self.ast.reg_map is not None:
+            for mt in self.ast.reg_map.mem_tables:
+                self._var_type_cache[mt.name] = f"{mt.name}_entry_t"
+            for reg in self.ast.reg_map.registers:
+                self._var_type_cache[reg.name] = f"{reg.name}_t"
+
+        # Known alias: pseudo-C name → reg_map name
+        _STRUCT_ALIASES = {
+            "TcamAclQosMacKey": "DsTcamAclQosMacKey",
+        }
+        for alias, real in _STRUCT_ALIASES.items():
+            if real in self._var_type_cache:
+                self._var_type_cache[alias] = self._var_type_cache[real]
+
+        # Fallback: check symbol table for any undeclared struct-like names
+        # (catches structs from .h files that were text-converted but not AST-parsed)
+        for sym_name, sym in self.symtab.symbols.items():
+            if sym.kind in ("struct", "table", "register"):
+                if sym_name not in self._var_type_cache:
+                    if sym.kind == "struct":
+                        self._var_type_cache[sym_name] = f"{sym_name}_t"
+                    elif sym.kind == "table":
+                        self._var_type_cache[sym_name] = f"{sym_name}_entry_t"
+                    elif sym.kind == "register":
+                        self._var_type_cache[sym_name] = f"{sym_name}_t"
+
+    def _resolve_var_type(self, vname: str, default: str = "uint32_t") -> str:
+        """Return the C type for a variable name, or default if unknown."""
+        if vname in self._var_type_cache:
+            return self._var_type_cache[vname]
+        # Heuristic: names starting with uppercase (DSL struct/register convention)
+        # are likely struct types from .h files. Assume {name}_t.
+        if vname and vname[0].isupper():
+            return f"{vname}_t"
+        return default
 
     # ==================================================================
     # helpers
@@ -397,19 +446,36 @@ class CCodeGenerator:
             for sdef in self.ast.structs:
                 buf.extend(self._gen_struct(sdef))
 
+        # Generate instance variables for structs (unless already declared as globals)
+        _global_names = {g.name for g in (self.ast.globals or [])}
+        if hasattr(self.ast, 'structs') and self.ast.structs:
+            buf.append("/* Struct instance variables */")
+            for sdef in self.ast.structs:
+                if sdef.name not in _global_names:
+                    buf.append(f"{sdef.name}_t {sdef.name};")
+            buf.append("")
+
         # globals (from .h files + parsed .c declarations)
         if hasattr(self.ast, 'globals') and self.ast.globals:
             buf.append("/* Global variable declarations (from DSL .h files) */")
             for g in self.ast.globals:
+                # Skip PacketByte — already declared as extern array above
+                if g.name == "PacketByte":
+                    continue
                 if g.var_type is not None:
                     type_str = self._type_to_c(g.var_type)
                     init_str = ""
                     if g.init is not None:
+                        # Check if init references undeclared identifiers → fallback to 0
                         init_val = self._gen_expr(g.init)
+                        if self._init_uses_undeclared(g.init):
+                            init_val = "0"
                         init_str = f" = {init_val}"
                     buf.append(f"{type_str} {g.name}{init_str};")
                 else:
-                    # Untyped global (e.g. uint8 PacketByte[])
+                    # Untyped global (e.g. uint8 PacketByte[]) — skip if already handled
+                    if g.name == "PacketByte":
+                        continue
                     buf.append(f"uint8_t {g.name}[];")
             buf.append("")
 
@@ -463,6 +529,10 @@ class CCodeGenerator:
         cross_func_vars -= set(all_global_tables.keys())
         cross_func_vars -= {"PacketByte", "PacketByte0", "PacketByte5", "PacketByte6",
                             "PacketByte11", "PacketByte12", "PacketByte13"}
+        # Remove names already declared as DSL globals (from .h files)
+        if hasattr(self.ast, 'globals') and self.ast.globals:
+            _global_names = {g.name for g in self.ast.globals}
+            cross_func_vars -= _global_names
         # Remove PacketByte<N> pattern names
         cross_func_vars = {n for n in cross_func_vars if self._is_packet_byte_index(n) is None}
         # Remove register/table names (identifiers ending in Ctl, or known register names)
@@ -608,13 +678,15 @@ class CCodeGenerator:
 
         # Step 4: promote all VarDeclStmt variables to function top
         for vname in sorted(all_var_decl_names):
-            lines.append(self._indent(f"uint32_t {vname} = 0; /* var-decl */"))
+            vtype = self._resolve_var_type(vname)
+            lines.append(self._indent(f"{vtype} {vname}; /* var-decl */"))
 
         # Step 4b: 表读取 entry variables are now GLOBAL — skip local declaration
 
         # Step 5: declare 自动声明 variables
         for vname in sorted(undeclared):
-            lines.append(self._indent(f"uint32_t {vname} = 0; /* auto-declared */"))
+            vtype = self._resolve_var_type(vname)
+            lines.append(self._indent(f"{vtype} {vname} = {{0}}; /* auto-declared */"))
 
         # Step 6: record all declared names for _gen_var_decl dedup
         self._declared_vars = set()
@@ -660,12 +732,14 @@ class CCodeGenerator:
             undeclared = {n for n in undeclared if " " not in n}
 
         for vname in sorted(undeclared):
-            lines.append(self._indent(f"static uint32_t {vname} = 0; /* auto-declared */"))
+            vtype = self._resolve_var_type(vname)
+            lines.append(self._indent(f"static {vtype} {vname}; /* auto-declared */"))
 
         # promote VarDeclStmt variables (static, since process)
         for vname in sorted(all_pvar_names):
-            lines.append(self._indent(f"static uint32_t {vname} = 0; /* var-decl */"))
-        self._process_vars.update({n: "uint32_t" for n in all_pvar_names})
+            vtype = self._resolve_var_type(vname)
+            lines.append(self._indent(f"static {vtype} {vname}; /* var-decl */"))
+        self._process_vars.update({n: self._resolve_var_type(n) for n in all_pvar_names})
 
         # 表读取 entry variables are now GLOBAL — skip local declaration
 
@@ -783,6 +857,22 @@ class CCodeGenerator:
         elif isinstance(stmt, CaseStmt):
             self._collect_table_read_names(stmt.stmt, names)
 
+    def _init_uses_undeclared(self, expr: Expr) -> bool:
+        """Check if an initializer expression references undeclared identifiers.
+        Such expressions cannot be used in C global variable initialization."""
+        if isinstance(expr, IdentifierExpr):
+            sym = self.symtab.lookup(expr.name)
+            return sym is None and expr.name not in self._var_type_cache
+        if isinstance(expr, BitSliceExpr):
+            return self._init_uses_undeclared(expr.base)
+        if isinstance(expr, BinaryOpExpr):
+            return self._init_uses_undeclared(expr.left) or self._init_uses_undeclared(expr.right)
+        if isinstance(expr, UnaryOpExpr):
+            return self._init_uses_undeclared(expr.operand)
+        if isinstance(expr, ConcatExpr):
+            return any(self._init_uses_undeclared(p) for p in expr.parts)
+        return False
+
     def _collect_table_read_types(self, stmt: "Optional[Stmt]", types: "dict[str, str]") -> None:
         """Recursively collect TableReadStmt target_var → entry_type mapping."""
         if stmt is None:
@@ -856,12 +946,22 @@ class CCodeGenerator:
                 "PacketByte", "hash1", "enqueue_packet", "send_packet",
             ):
                 declared.add(n)
+            # Known struct/register/table types from DSL → let auto-declare use correct type
+            # (don't skip — _resolve_var_type will provide the right C type)
+            if n in self._var_type_cache:
+                pass
             # PacketByte<N> identifiers are array element references, not variables
             if self._is_packet_byte_index(n) is not None:
                 declared.add(n)
             # Cross-function shared variables (already declared global)
             if hasattr(self, '_cross_func_vars') and n in self._cross_func_vars:
                 declared.add(n)
+            # Globally declared variables (from .h files) → skip auto-declare
+            if hasattr(self.ast, 'globals') and self.ast.globals:
+                for g in self.ast.globals:
+                    if g.name == n:
+                        declared.add(n)
+                        break
         # filter out multi-word identifiers (natural-language residue from hw primitives)
         names = {n for n in names if " " not in n}
         # 自动纠正 common typo: PacketBypte → PacketByte, DsMacAing → DsMacAging
