@@ -977,26 +977,32 @@ class PseudoCParser:
             width = len(raw) * 4  #  each hex digit = 4 bits
             return HexLiteral(value=val, width=width)
 
-        # -- 二进制字面量（Verilog风格） --
+        # -- 二进制字面量（Verilog风格 N'b/N'h/N'd） --
         if tt == TokenType.BIN_LITERAL:
             tok = self._advance()
             v = tok.value
-            # Track bit_concat usage for N'b/N'h literals
+            # Track bit_concat usage for N'b/N'h/N'd literals
             if not self.syntax_features.get("bit_concat", False):
                 self._bit_concat_used = True
-            # parse N'bXXXX or N'hXXXX
+            # parse N'bXXXX, N'hXXXX, or N'dXXXX
             val: int = 0
             width: int = 0
-            if "'b" in v.lower():
-                width_str, _, bits = v.lower().partition("'b")
+            v_lower = v.lower()
+            if "'b" in v_lower:
+                width_str, _, bits = v_lower.partition("'b")
                 width = int(width_str) if width_str.isdigit() else len(bits)
                 bits = bits.replace("_", "").replace("?", "0")
                 val = int(bits, 2)
-            elif "'h" in v.lower():
-                width_str, _, hex_part = v.lower().partition("'h")
+            elif "'h" in v_lower:
+                width_str, _, hex_part = v_lower.partition("'h")
                 width = int(width_str) if width_str.isdigit() else 0
                 hex_part = hex_part.replace("_", "")
                 val = int(hex_part, 16)
+            elif "'d" in v_lower:
+                width_str, _, dec_part = v_lower.partition("'d")
+                width = int(width_str) if width_str.isdigit() else 0
+                dec_part = dec_part.replace("_", "")
+                val = int(dec_part, 10)
             return BinLiteral(value=val, width=width)
 
         # -- 括号表达式 --

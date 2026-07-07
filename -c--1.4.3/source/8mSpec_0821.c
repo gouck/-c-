@@ -36,8 +36,8 @@ process forward() {
 	// Enqueue waiting for being scheduled.
 }
 
-void bitConcatSyntaxCheck() {
-	testa[5:0] = 6'h01;
+process bitConcatSyntaxCheck() {
+	testa[5:0] =  (PI.SS1[7:0] == 8'd58) ? 6'h01 : 6'h02;
 	testb[5:0] = 6'h02;
 	testc[5:0] = 6'h03;
 	testd[5:0] = 6'h04;

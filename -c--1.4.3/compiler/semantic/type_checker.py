@@ -340,6 +340,14 @@ class TypeChecker:
 
         # ---- BinLiteral ----
         if isinstance(expr, BinLiteral):
+            # Overflow check: value must fit in declared width
+            if expr.width > 0:
+                max_val = (1 << expr.width) - 1
+                if expr.value > max_val:
+                    self.errors.append(
+                        f"Verilog literal overflow: {expr.width}'d{expr.value} "
+                        f"does not fit in {expr.width} bits (max={max_val})"
+                    )
             return BitVectorType(width=expr.width)
 
         # ---- BinaryOpExpr ----

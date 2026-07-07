@@ -339,9 +339,9 @@ class PseudoCLexer:
             while self._current().isdigit():
                 digits += self._current()
                 self._advance()
-            if self._current() == "'" and self._peek(1) in ("b", "B", "h", "H"):
-                radix_ch = self._peek(1).lower()  #  'b' or 'h'
-                self._advance(2)  #  skip 'b / 'h
+            if self._current() == "'" and self._peek(1) in ("b", "B", "h", "H", "d", "D"):
+                radix_ch = self._peek(1).lower()  #  'b', 'h', or 'd'
+                self._advance(2)  #  skip 'b / 'h / 'd
                 lit_body = ""
                 if radix_ch == "b":
                     while self.pos < len(self.source) and (
@@ -355,14 +355,14 @@ class PseudoCLexer:
                         raise SyntaxError(
                             f"Invalid binary literal 'b{lit_body}' at line {line}, column {col}"
                         )
-                    # Check for trailing digits (e.g., 2'b102 → 2 is not part of binary)
+                    # Check for trailing digits
                     if self.pos < len(self.source) and self._current().isdigit():
                         raise SyntaxError(
                             f"Invalid binary literal: unexpected digit '{self._current()}' "
                             f"after 'b{lit_body}' at line {line}, column {col}. "
                             f"Binary literals only accept 0, 1, _, ?."
                         )
-                else:  #  hex
+                elif radix_ch == "h":
                     while self.pos < len(self.source) and (
                         self._current().isalnum() or self._current() == "_"
                     ):
@@ -374,15 +374,36 @@ class PseudoCLexer:
                         raise SyntaxError(
                             f"Invalid hex literal 'h{lit_body}' at line {line}, column {col}"
                         )
-                    # Check for trailing hex digits (e.g., 6'hG → G was consumed)
-                    # This is already caught by the validation above since G would be consumed
-                    # but we also check if the next char is a hex digit (shouldn't happen since
-                    # we consumed all alnum chars)
                     if self.pos < len(self.source) and self._current().isalnum() and \
                        self._current().lower() in "abcdef":
                         raise SyntaxError(
                             f"Invalid hex literal: unexpected character '{self._current()}' "
                             f"after 'h{lit_body}' at line {line}, column {col}"
+                        )
+                elif radix_ch == "d":
+                    # Decimal body: digits and underscores
+                    while self.pos < len(self.source) and (
+                        self._current().isdigit() or self._current() == "_"
+                    ):
+                        lit_body += self._current()
+                        self._advance()
+                    # Validate: decimal body must contain at least one digit
+                    clean_body = lit_body.replace("_", "")
+                    if not clean_body:
+                        raise SyntaxError(
+                            f"Invalid decimal literal: 'd{lit_body}' has no digits "
+                            f"at line {line}, column {col}"
+                        )
+                    if not clean_body.isdigit():
+                        raise SyntaxError(
+                            f"Invalid decimal literal 'd{lit_body}' at line {line}, column {col}. "
+                            f"Decimal literals only accept 0-9 and _."
+                        )
+                    # Check for trailing digits that would extend the value
+                    if self.pos < len(self.source) and self._current().isdigit():
+                        raise SyntaxError(
+                            f"Invalid decimal literal: unexpected digit '{self._current()}' "
+                            f"after 'd{lit_body}' at line {line}, column {col}"
                         )
                 # Validate width: must be > 0
                 try:
@@ -396,7 +417,7 @@ class PseudoCLexer:
                     raise SyntaxError(
                         f"Invalid literal width '{digits}' at line {line}, column {col}"
                     )
-                value = digits + "'" + ("b" if radix_ch == "b" else "h") + lit_body
+                value = digits + "'" + radix_ch + lit_body
                 return self._make_token(
                     TokenType.BIN_LITERAL, value, line, col
                 )

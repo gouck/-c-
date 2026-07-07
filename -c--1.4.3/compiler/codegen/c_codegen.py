@@ -1375,7 +1375,12 @@ class CCodeGenerator:
                 hex_digits = (v.bit_length() + 3) // 4
                 return f"0x{v:0{hex_digits}x}"
         if isinstance(expr, BinLiteral):
-            return str(expr.value)
+            # Output as hex for readability: 8'd58 → 0x3A, 6'd3 → 0x3
+            v = expr.value
+            if v == 0:
+                return "0"
+            hex_width = (expr.width + 3) // 4 if expr.width > 0 else (v.bit_length() + 3) // 4
+            return f"0x{v:0{hex_width}x}"
         if isinstance(expr, BinaryOpExpr):
             return self._gen_binary(expr)
         if isinstance(expr, UnaryOpExpr):
