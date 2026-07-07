@@ -27,10 +27,23 @@ _C_KEYWORDS = {
 
 
 def _sanitise_c_name(name: str) -> str:
-    """Prefix C keywords with '__' to avoid conflicts (e.g. static → __static)."""
-    if name in _C_KEYWORDS:
-        return "__" + name
-    return name
+    """Make a valid C identifier from a register field name.
+
+    Rules:
+      1. Replace non-alphanumeric/non-underscore chars with '_'
+      2. If first char is a digit, prefix with '_'
+      3. If result is a C keyword, prefix with '__'
+    """
+    import re
+    # Replace non-alphanumeric, non-underscore with '_'
+    s = re.sub(r'[^a-zA-Z0-9_]', '_', name)
+    # Prefix with '_' if starts with digit
+    if s and s[0].isdigit():
+        s = '_' + s
+    # Prefix C keywords with '__'
+    if s in _C_KEYWORDS:
+        s = '__' + s
+    return s
 
 
 def _field_width(f: FieldDecl) -> int:

@@ -179,3 +179,22 @@ vlanId12	6	11	0	N	N	N	N	vlanId12 register	12'b0
 vlanId13	6	23	12	N	N	N	N	vlanId13 register	12'b0
 vlanId14	7	11	0	N	N	N	N	vlanId14 register	12'b0
 vlanId15	7	23	12	N	N	N	N	vlanId15 register	12'b0
+
+Fields	Offset	HiBit	LoBit	ReadOnly	ReadIndicate	WriteIndicate	WriteOneIndicate	Description	DsTcamAclQosMacKey
+macDa	0	31	0	N	N	N	N	Destination MAC address	32'h0
+macDaHi	1	15	0	N	N	N	N	Destination MAC address	16'h0
+12HdrProtocol	1	31	16	N	N	N	N	l2 protocol type	16'h0
+12SubType	2	7	0	N	N	N	N	l2 subtype	8'h0
+cos	2	10	8	N	N	N	N	The internal Cos after classification, it is in PacketInfo	3'h0
+keyPortBmp	2	18	11	N	N	N	N	key port bmp bit	8'h0
+rsv0	2	20	19	N	N	N	N	rsv0	2'h0
+tableId0	2	23	21	N	N	N	N	Table ID	3'h0
+reserve0	2	31	24	N	N	N	N	Reserve0	8'h0
+macSa	3	31	0	N	N	N	N	Source MAC address	32'h0
+macSaHi	4	15	0	N	N	N	N	Source MAC address	16'h0
+ctag	4	31	16	N	N	N	N	ctag data	16'h0
+aclLabel	5	5	0	N	N	N	N	ACL and QoS label	6'h0
+vlanId	5	17	6	N	N	N	N	The internal VlanId after classification, it is in PacketInfo	12'h0
+stpState	5	19	18	N	N	N	N	stp state	2'h0
+rsv1	5	20	20	N	N	N	N	rsv1	1'h0
+tableId1	5	23	21	N	N	N	N	Table ID	3'h0

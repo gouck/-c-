@@ -17,6 +17,7 @@ from compiler.parser.ast_nodes import (
     BinaryOpExpr, UnaryOpExpr, FieldAccessExpr, BitSliceExpr,
     BitIndexExpr, FieldIndexExpr, CompositeFieldExpr,
     ConcatExpr, FunctionCallExpr, MaxMinExpr, RangeExpr, CompoundExpr,
+    DesignatedInitExpr,
     Expr,
     # statements
     CompoundStmt, WhileStmt, ForStmt, IfStmt, SwitchStmt, CaseStmt,
@@ -191,6 +192,9 @@ class TypeChecker:
                             f"bit concat width mismatch: lhs width={lhs_w}, rhs width={rhs_w}"
                         )
                         return
+                elif isinstance(stmt.rhs, DesignatedInitExpr):
+                    # Designated init: skip width check (handled by codegen)
+                    return
                 elif isinstance(stmt.rhs, ConcatExpr):
                     # RHS is concat but LHS is not bit-slice: still check width
                     if rhs_w != lhs_w:

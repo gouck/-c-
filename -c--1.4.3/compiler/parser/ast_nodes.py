@@ -132,6 +132,19 @@ class ConcatExpr:
 
 
 @dataclass
+class FieldInitItem:
+    """Single field initialization in a designated initializer: .field = expr"""
+    field: str
+    expr: "Expr"
+
+
+@dataclass
+class DesignatedInitExpr:
+    """Designated field initializer: { .field1 = expr1, .field2 = expr2, ... }"""
+    items: List[FieldInitItem] = field(default_factory=list)
+
+
+@dataclass
 class FunctionCallExpr:
     """Function call expression."""
     name: str
@@ -400,6 +413,8 @@ class PseudoCModel:
     name: str
     processes: List[ProcessDef] = field(default_factory=list)
     functions: List[FunctionDef] = field(default_factory=list)
+    globals: List[GlobalVarDecl] = field(default_factory=list)
+    structs: List[StructDef] = field(default_factory=list)
 
 
 @dataclass

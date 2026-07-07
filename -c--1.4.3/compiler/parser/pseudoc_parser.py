@@ -17,6 +17,7 @@ from compiler.parser.ast_nodes import (
     BinaryOpExpr, UnaryOpExpr, FieldAccessExpr, BitSliceExpr,
     BitIndexExpr, FieldIndexExpr, CompositeFieldExpr,
     ConcatExpr, FunctionCallExpr, MaxMinExpr, RangeExpr, CompoundExpr,
+    FieldInitItem, DesignatedInitExpr,
     Expr,
     # statements
     CompoundStmt, WhileStmt, ForStmt, IfStmt, SwitchStmt, CaseStmt,
@@ -242,6 +243,8 @@ class PseudoCParser:
             name="8mSpec",
             processes=processes,
             functions=functions,
+            globals=globals,
+            structs=structs,
         )
 
     def _try_parse_function(self) -> bool:
@@ -524,13 +527,36 @@ class PseudoCParser:
         # -- 尝试变量声明模式: IDENT [ expr : expr ] = expr ; --
         if (self._check(TokenType.IDENTIFIER) and
                 self._peek_type_at(1) == TokenType.LBRACKET):
-            id_tok = self._advance()  #  name
-            self._advance()           #  [
-            # check if next-next is COLON (bit-slice decl [hi:lo]) vs expr
+            # Peek ahead to see if RHS is { .field = ... } (designated init)
+            # If so, parse as AssignStmt instead of VarDeclStmt
+            id_tok = self._advance()  # name
+            self._advance()           # [
             self.pos = saved_pos
-            # we need a deeper check; just try to parse and rewind on failure
             try:
-                return self._parse_var_decl()
+                result = self._parse_var_decl()
+                # If the initializer is a DesignatedInitExpr, treat as AssignStmt
+                if isinstance(result, VarDeclStmt) and isinstance(result.init, DesignatedInitExpr):
+                    # Need hi/lo from the original parse — re-parse to get them
+                    self.pos = saved_pos
+                    name_tok = self._expect(TokenType.IDENTIFIER)
+                    self._expect(TokenType.LBRACKET)
+                    hi_expr = self.parse_expression()
+                    self._expect(TokenType.COLON)
+                    lo_expr = self.parse_expression()
+                    self._expect(TokenType.RBRACKET)
+                    self._expect(TokenType.ASSIGN)
+                    rhs = self.parse_expression()  # DesignatedInitExpr
+                    self._expect(TokenType.SEMICOLON)
+                    # Extract constant hi/lo if possible
+                    hi = hi_expr.value if isinstance(hi_expr, IntLiteral) else 0
+                    lo = lo_expr.value if isinstance(lo_expr, IntLiteral) else 0
+                    lhs = BitSliceExpr(
+                        base=IdentifierExpr(name=name_tok.value),
+                        hi_bit=hi,
+                        lo_bit=lo,
+                    )
+                    return AssignStmt(lhs=lhs, rhs=rhs)
+                return result
             except ParseError:
                 self.pos = saved_pos
 
@@ -1012,9 +1038,25 @@ class PseudoCParser:
             self._expect(TokenType.RPAREN)
             return expr
 
-        # -- 拼接: { expr, ... }  or  { expr, ..., expr } --
+        # -- 拼接: { expr, ... }  or  { expr, ..., expr }  or  { .field = val, ... } --
         if tt == TokenType.LBRACE:
             self._advance()
+            # Check for designated field initializer: { .field = value, .field = value }
+            if self._check(TokenType.DOT):
+                items: List[FieldInitItem] = []
+                while not self._check(TokenType.RBRACE):
+                    self._expect(TokenType.DOT)                    # .fieldName
+                    field_tok = self._expect(TokenType.IDENTIFIER)
+                    self._expect(TokenType.ASSIGN)                 # = value
+                    val = self.parse_expression()
+                    items.append(FieldInitItem(field=field_tok.value, expr=val))
+                    # comma separator (optional after last field)
+                    if not self._match(TokenType.COMMA):
+                        break
+                self._expect(TokenType.RBRACE)
+                self._bit_concat_used = True
+                return DesignatedInitExpr(items=items)
+
             # Track bit_concat usage
             if not self.syntax_features.get("bit_concat", False):
                 self._bit_concat_used = True

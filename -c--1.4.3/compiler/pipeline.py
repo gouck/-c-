@@ -245,6 +245,8 @@ class CompilerPipeline:
         self.translation_unit = TranslationUnit(
             model=self.spec_ast,
             reg_map=self.reg_map,
+            globals=self.spec_ast.globals,
+            structs=self.spec_ast.structs,
         )
 
     # ------------------------------------------------------------------
@@ -489,11 +491,15 @@ class CompilerPipeline:
             if self.verbose and (not self.project_mode or self.merge_only):
                 print(f"    (output.c includes {len(reg_drv_headers)} files directly)")
         else:
+            # 单 reg 文件：使用实际 basename 动态命名
+            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
             drv_gen = CRegDriverGenerator(self.reg_map)
-            header = drv_gen.generate_header()
-            source = drv_gen.generate_source()
-            h_path = os.path.join(self.output_dir, "reg_drv.h")
-            c_path = os.path.join(self.output_dir, "reg_drv.c")
+            header = drv_gen.generate_header(guard_suffix=reg_stem)
+            source = drv_gen.generate_source(header_name=reg_stem)
+            h_name = f"reg_drv_{reg_stem}.h"
+            c_name = f"reg_drv_{reg_stem}.c"
+            h_path = os.path.join(self.output_dir, h_name)
+            c_path = os.path.join(self.output_dir, c_name)
             with open(h_path, "w", encoding="utf-8") as f:
                 f.write(header)
             with open(c_path, "w", encoding="utf-8") as f:
@@ -501,16 +507,27 @@ class CompilerPipeline:
             if self.verbose:
                 print(f"    {h_path} ({len(header)} bytes)")
                 print(f"    {c_path} ({len(source)} bytes)")
+            # 单 reg 文件：reg_drv_headers 供后续 project mode 和 include 使用
+            reg_drv_headers.append(h_name)
+            # 也生成 reg_drv_common.h（单 reg 文件仍然需要 bitfield 宏）
+            if not self.project_mode or self.merge_only:
+                common_macros = CRegDriverGenerator._gen_bitfield_macros()
+                common_h = "#ifndef _REG_DRV_COMMON_H_\n#define _REG_DRV_COMMON_H_\n\n"
+                common_h += "#include <stdint.h>\n\n"
+                common_h += "\n".join(common_macros) + "\n\n"
+                common_h += "#endif /* _REG_DRV_COMMON_H_ */\n"
+                common_path = os.path.join(self.output_dir, "reg_drv_common.h")
+                with open(common_path, "w", encoding="utf-8") as f:
+                    f.write(common_h)
+                if self.verbose:
+                    print(f"    {common_path} (shared macros)")
 
         # -- 生成 merged output.c (向后兼容，工程模式下跳过) --
         if not self.project_mode or self.merge_only:
             codegen = CCodeGenerator(self.translation_unit, self.symtab,
                                      syntax_features=self.syntax_features)
             codegen._trace_enabled = True
-            if hasattr(self, '_individual_reg_maps') and len(self._individual_reg_maps) > 1:
-                main_code = codegen.generate(reg_drv_includes=reg_drv_headers)
-            else:
-                main_code = codegen.generate()
+            main_code = codegen.generate(reg_drv_includes=reg_drv_headers if reg_drv_headers else None)
             out_path = os.path.join(self.output_dir, "output.c")
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(main_code)
@@ -523,10 +540,7 @@ class CompilerPipeline:
             codegen = CCodeGenerator(self.translation_unit, self.symtab,
                                      syntax_features=self.syntax_features)
             codegen._trace_enabled = True
-            if hasattr(self, '_individual_reg_maps') and len(self._individual_reg_maps) > 1:
-                main_code = codegen.generate(reg_drv_includes=reg_drv_headers)
-            else:
-                main_code = codegen.generate()
+            main_code = codegen.generate(reg_drv_includes=reg_drv_headers if reg_drv_headers else None)
 
         # ──  方案B: 多文件工程输出 ──
         if self.project_mode and not self.merge_only:
@@ -607,23 +621,32 @@ class CompilerPipeline:
                 print(f"    {out_path} ({len(c_text)} bytes)")
 
         # ── 2. 拆分 merged_code → 8m_common.c（声明定义）+ 各函数文件 ──
+        # 策略：扫描 generated C 代码，在第一个 void/proc 函数定义处分割
+        #   preamble（struct/global/include）→ 8m_common.c
+        #   函数/process 实现 → 按源文件分到 8m_X.c
         all_lines = merged_code.split('\n')
-        split_idx = 0
+        
+        # 查找第一个函数/process 定义行（"void xxx(" 或 "process_xxx_tick"）
+        code_start_idx = len(all_lines)
         for i, l in enumerate(all_lines):
-            if '@8m-file:' in l:
-                split_idx = i
-                break
-
-        # preamble → 8m_common.c（只编译一次）+ 8m_globals_extern.h（extern 声明）
-        preamble_lines = all_lines[:split_idx]
+            s = l.strip()
+            # 匹配函数定义行（非声明，非注释）
+            if (re.match(r'^(static\s+)?void\s+\w+\s*\(', s) and '{' in s) or \
+               re.match(r'^void\s+\w+_tick\s*\(', s):
+                # 确保这不是函数声明（声明行不含{，定义行含{）
+                if '{' in s or (i+1 < len(all_lines) and '{' in all_lines[i+1]):
+                    code_start_idx = i
+                    break
+        
+        # preamble → 8m_common.c（struct + global + include）
+        preamble_lines = all_lines[:code_start_idx]
         # 去掉在 8m_runtime.h 中已有的函数定义，只保留变量声明
-        # 去掉已在 8m_runtime.h 中定义的函数/宏（保留 weak 符号供 tb.c 覆盖）
         in_skip_block = False
         filtered_lines = []
         for l in preamble_lines:
             s = l.strip()
             if s.startswith('__attribute__') and 'weak' in s:
-                filtered_lines.append(l)  # 保留 weak 函数（供 tb.c 覆盖）
+                filtered_lines.append(l)
                 in_skip_block = True
                 continue
             if s.startswith('static inline') or '#define FIELD_INDEX_GET' in s or '#define Max' in s or '#define Max3' in s or '_concat_range' in s:
@@ -643,17 +666,18 @@ class CompilerPipeline:
                 preamble_text = preamble_text.replace(f'#include "{h_name}"',
                                                        f'#include "../include/{h_name}"')
         else:
-            # 单 reg 文件：将 reg_drv.h 映射到 reg_drv_tinyReg.h
+            # 单 reg 文件：动态映射 reg_drv.h → reg_drv_<basename>.h
+            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
             preamble_text = preamble_text.replace(
                 '#include "reg_drv.h"',
-                '#include "../include/reg_drv_tinyReg.h"')
+                f'#include "../include/reg_drv_{reg_stem}.h"')
         common_path = os.path.join(src_dir, "8m_common.c")
         with open(common_path, "w", encoding="utf-8") as f:
             f.write(preamble_text + '\n')
         if self.verbose:
             print(f"    {common_path} ({len(preamble_text)} bytes)")
 
-        # 从 preamble 中提取变量声明 → extern 头文件
+        # 从 preamble 中提取变量声明 → extern 头文件（总是生成，即使空）
         extern_lines = []
         for l in preamble_lines:
             s = l.strip()
@@ -663,41 +687,68 @@ class CompilerPipeline:
                 extern_lines.append(f"extern {s.split('=')[0].strip()};")
             elif re.match(r'\w+_entry_t\s+\w+\s*;', s):
                 extern_lines.append(s)
-        if extern_lines:
-            # Determine which reg_drv headers to include
-            if reg_drv_headers:
-                reg_includes = "\n".join(f'#include "{h}"' for h in reg_drv_headers if h.endswith('.h'))
-            else:
-                reg_includes = '#include "reg_drv_tinyReg.h"'
-            extern_h = ("#ifndef _8M_GLOBALS_EXTERN_H_\n#define _8M_GLOBALS_EXTERN_H_\n\n"
-                        "#include <stdint.h>\n"
-                        f"{reg_includes}\n\n"
-                        + '\n'.join(extern_lines) + "\n\n"
-                        "#endif /* _8M_GLOBALS_EXTERN_H_ */\n")
-            extern_path = os.path.join(inc_dir, "8m_globals_extern.h")
-            with open(extern_path, "w", encoding="utf-8") as f:
-                f.write(extern_h)
-            if self.verbose:
-                print(f"    {extern_path} ({len(extern_h)} bytes) [extern decls]")
+        # Always generate 8m_globals_extern.h (needed by switch_api_gen.c and 8m_*.c)
+        # Determine which reg_drv headers to include
+        if reg_drv_headers:
+            reg_includes = "\n".join(f'#include "{h}"' for h in reg_drv_headers if h.endswith('.h'))
+        else:
+            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
+            reg_includes = f'#include "reg_drv_{reg_stem}.h"'
+        extern_h = ("#ifndef _8M_GLOBALS_EXTERN_H_\n#define _8M_GLOBALS_EXTERN_H_\n\n"
+                    "#include <stdint.h>\n"
+                    f"{reg_includes}\n\n"
+                    + '\n'.join(extern_lines) + "\n\n"
+                    "#endif /* _8M_GLOBALS_EXTERN_H_ */\n")
+        extern_path = os.path.join(inc_dir, "8m_globals_extern.h")
+        with open(extern_path, "w", encoding="utf-8") as f:
+            f.write(extern_h)
+        if self.verbose:
+            print(f"    {extern_path} ({len(extern_h)} bytes) [extern decls]")
 
-        # 各函数 → 独立 .c 文件（仅函数体 + include）
-        current_file = None
-        file_chunks: Dict[str, List[str]] = {}
-        for l in all_lines[split_idx:]:
-            m = re.match(r'/\* @8m-file:\s*(\S+)\s*\*/', l)
-            if m:
-                base = os.path.splitext(m.group(1))[0]
-                current_file = f"8m_{base}.c"
-                if current_file not in file_chunks:
-                    file_chunks[current_file] = []  # 首次创建
-                continue
-            if current_file:
-                file_chunks[current_file].append(l)
+        # 各函数 → 独立 .c 文件
+        code_lines = all_lines[code_start_idx:]
+        if not code_lines:
+            # 没有函数代码：所有内容已在 preamble 中
+            pass
+        else:
+            # 尝试按源文件拆分；如果无 @8m-file 标记，全部放入首个 .c 对应的文件
+            current_file = None
+            file_chunks: Dict[str, List[str]] = {}
+            has_markers = any('@8m-file:' in l for l in code_lines)
+            
+            if has_markers:
+                for l in code_lines:
+                    m = re.match(r'/\* @8m-file:\s*(\S+)\s*\*/', l)
+                    if m:
+                        base = os.path.splitext(m.group(1))[0]
+                        current_file = f"8m_{base}.c"
+                        if current_file not in file_chunks:
+                            file_chunks[current_file] = []
+                        continue
+                    if current_file:
+                        file_chunks[current_file].append(l)
+            else:
+                # 无标记：所有代码放入第一个 .c 源文件对应的输出
+                if self.c_files:
+                    first_cf = os.path.basename(self.c_files[0])
+                    first_base = os.path.splitext(first_cf)[0]
+                    current_file = f"8m_{first_base}.c"
+                    file_chunks[current_file] = list(code_lines)
+
+        # 构建动态 base_includes（根据实际 reg 文件）
+        reg_include_lines = []
+        if reg_drv_headers:
+            for h in reg_drv_headers:
+                if h.endswith('.h'):
+                    reg_include_lines.append(f'#include "../include/{h}"')
+        else:
+            # 单 reg 文件：使用实际 basename
+            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
+            reg_include_lines.append(f'#include "../include/reg_drv_{reg_stem}.h"')
 
         base_includes = (
             '#include "../include/reg_drv_common.h"\n'
-            '#include "../include/reg_drv_tinyReg.h"\n'
-            '#include "../include/reg_drv_tinyReg2.h"\n'
+            + '\n'.join(reg_include_lines) + '\n'
             '#include "../include/8m_runtime.h"\n'
             '#include "../include/8m_globals_extern.h"\n'
             '#include "../include/trace_instr.h"\n'
@@ -757,8 +808,9 @@ class CompilerPipeline:
                     print(f"    {h_path} ({len(header)} bytes)")
                     print(f"    {c_path} ({len(source)} bytes)")
         else:
-            # 单 reg 文件 → 生成 reg_drv_common.h + reg_drv_tinyReg.h/.c 到 c_project
-            # (source files always include reg_drv_common.h + reg_drv_tinyReg.h)
+            # 单 reg 文件 → 使用实际 basename 生成 reg_drv 文件（不重复添加到列表）
+            reg_stem = os.path.splitext(os.path.basename(self.reg_paths[0]))[0] if self.reg_paths else "tinyReg"
+
             common_macros = CRegDriverGenerator._gen_bitfield_macros()
             common_h = "#ifndef _REG_DRV_COMMON_H_\n#define _REG_DRV_COMMON_H_\n\n"
             common_h += "#include <stdint.h>\n\n"
@@ -771,30 +823,16 @@ class CompilerPipeline:
                 print(f"    {common_path} ({len(common_h)} bytes)")
 
             drv_gen = CRegDriverGenerator(self.reg_map)
-            header = drv_gen.generate_header(guard_suffix="tinyReg")
-            source = drv_gen.generate_source(header_name="tinyReg")
-            h_path = os.path.join(inc_dir, "reg_drv_tinyReg.h")
-            c_path = os.path.join(src_dir, "reg_drv_tinyReg.c")
+            header = drv_gen.generate_header(guard_suffix=reg_stem)
+            source = drv_gen.generate_source(header_name=reg_stem)
+            h_name = f"reg_drv_{reg_stem}.h"
+            c_name = f"reg_drv_{reg_stem}.c"
+            h_path = os.path.join(inc_dir, h_name)
+            c_path = os.path.join(src_dir, c_name)
             with open(h_path, "w", encoding="utf-8") as f:
                 f.write(header)
             with open(c_path, "w", encoding="utf-8") as f:
                 f.write(source)
-            if self.verbose:
-                print(f"    {h_path} ({len(header)} bytes)")
-                print(f"    {c_path} ({len(source)} bytes)")
-
-            # Also generate a dummy reg_drv_tinyReg2.h (empty, satisfies includes)
-            dummy_tinyreg2_h = (
-                "#ifndef _REG_DRV_TINYREG2_H_\n"
-                "#define _REG_DRV_TINYREG2_H_\n"
-                "/* No second register file provided — placeholder */\n"
-                "#endif /* _REG_DRV_TINYREG2_H_ */\n"
-            )
-            tr2_path = os.path.join(inc_dir, "reg_drv_tinyReg2.h")
-            with open(tr2_path, "w", encoding="utf-8") as f:
-                f.write(dummy_tinyreg2_h)
-            if self.verbose:
-                print(f"    {tr2_path} ({len(dummy_tinyreg2_h)} bytes) [placeholder]")
             if self.verbose:
                 print(f"    {h_path} ({len(header)} bytes)")
                 print(f"    {c_path} ({len(source)} bytes)")
@@ -834,7 +872,7 @@ tb: $(OBJS)
             print(f"    {mk_path} ({len(makefile)} bytes)")
 
         # ── 6. 生成 switch_api_gen.c/.h（testbench 接口） ──
-        self._generate_switch_api_files(proj_dir)
+        self._generate_switch_api_files(proj_dir, reg_drv_headers)
 
         # ── 6b. 生成 trace_instr.h/.c（TRACE_VAR 插桩支持） ──
         self._generate_trace_instr_files(proj_dir)
@@ -848,7 +886,7 @@ tb: $(OBJS)
     # Switch API auto-generation (testbench interface)
     # ------------------------------------------------------------------
 
-    def _generate_switch_api_files(self, proj_dir: str) -> None:
+    def _generate_switch_api_files(self, proj_dir: str, reg_drv_headers: List[str] = None) -> None:
         """Generate switch_api_gen.c/.h from reg_map + trace info."""
         import re
         inc_dir = os.path.join(proj_dir, "include")
@@ -890,6 +928,7 @@ tb: $(OBJS)
             trace_idx_names=trace_idx_names,
             trace_vars=all_trace_names,
             extern_vars=extern_vars,
+            reg_drv_headers=reg_drv_headers,
         )
 
         h_path = os.path.join(inc_dir, "switch_api_gen.h")
@@ -997,10 +1036,8 @@ void tb_trace_clear(void)           { _trace_idx = 0; }
         After codegen._trace_enabled=True, _gen_function() collects
         all auto-declared + var-decl variable names per function.
         This method writes global extern declarations and definitions.
+        Always generates at least a minimal header for switch_api_gen.c compat.
         """
-        if not hasattr(codegen, '_trace_vars') or not codegen._trace_vars:
-            return
-
         # Determine output directory
         if is_project:
             out_inc = os.path.join(self.output_dir, "c_project", "include")
@@ -1010,6 +1047,18 @@ void tb_trace_clear(void)           { _trace_idx = 0; }
             out_src = self.output_dir
         os.makedirs(out_inc, exist_ok=True)
         os.makedirs(out_src, exist_ok=True)
+
+        if not hasattr(codegen, '_trace_vars') or not codegen._trace_vars:
+            # Always generate minimal trace_extern.h for switch_api_gen.c compatibility
+            trace_h_path = os.path.join(out_inc, "8m_trace_extern.h")
+            if not os.path.exists(trace_h_path):
+                minimal = "#ifndef _8M_TRACE_EXTERN_H_\n#define _8M_TRACE_EXTERN_H_\n\n"
+                minimal += "#include <stdint.h>\n\n"
+                minimal += "/* No trace variables in this build */\n\n"
+                minimal += "#endif /* _8M_TRACE_EXTERN_H_ */\n"
+                with open(trace_h_path, "w", encoding="utf-8") as f:
+                    f.write(minimal)
+            return
 
         # Collect all trace variable names (only uint32_t for now)
         all_trace_vars: set[str] = set()

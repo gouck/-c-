@@ -14,6 +14,7 @@ from compiler.parser.ast_nodes import (
     BinaryOpExpr, UnaryOpExpr, FieldAccessExpr, BitSliceExpr,
     BitIndexExpr, FieldIndexExpr, CompositeFieldExpr,
     ConcatExpr, FunctionCallExpr, MaxMinExpr, RangeExpr,
+    DesignatedInitExpr, FieldInitItem,
     Expr,
     CompoundStmt, WhileStmt, ForStmt, IfStmt, SwitchStmt, CaseStmt,
     AssignStmt, CompoundAssignStmt, IncDecStmt,
@@ -25,6 +26,7 @@ from compiler.parser.ast_nodes import (
     FieldDecl, TranslationUnit,
 )
 from compiler.semantic.symbol_table import SymbolTable
+from compiler.codegen.cpp_reg_driver_gen import _sanitise_c_name
 
 
 # C keywords that must be prefixed with __ in field access
@@ -38,6 +40,12 @@ _FIELD_ALIASES: "dict[str, str]" = {
     "PriorAssignCtl.ip1Mask": "PriorAssignCtl.ip1MaskBit127To96",
     "LoopDetectCtl.loopMac": "LoopDetectCtl.loopMacHi",
     "PriorAssignCtl.dscpWeight": "PriorAssignCtl.DscpWeight",
+}
+
+# Field name aliases for designated initializers: pseudo-C field name → real field name
+_DESIGNATED_FIELD_ALIASES: "dict[str, str]" = {
+    "l2SubType": "12SubType",
+    "l2HdrProtocol": "12HdrProtocol",
 }
 
 # Table name aliases: pseudo-C name → actual reg_drv.h mem-array name
@@ -388,6 +396,22 @@ class CCodeGenerator:
         if hasattr(self.ast, 'structs') and self.ast.structs:
             for sdef in self.ast.structs:
                 buf.extend(self._gen_struct(sdef))
+
+        # globals (from .h files + parsed .c declarations)
+        if hasattr(self.ast, 'globals') and self.ast.globals:
+            buf.append("/* Global variable declarations (from DSL .h files) */")
+            for g in self.ast.globals:
+                if g.var_type is not None:
+                    type_str = self._type_to_c(g.var_type)
+                    init_str = ""
+                    if g.init is not None:
+                        init_val = self._gen_expr(g.init)
+                        init_str = f" = {init_val}"
+                    buf.append(f"{type_str} {g.name}{init_str};")
+                else:
+                    # Untyped global (e.g. uint8 PacketByte[])
+                    buf.append(f"uint8_t {g.name}[];")
+            buf.append("")
 
         # ---- collect all 表读取 entry variables across ALL functions/processes ----
         all_global_tables: "dict[str, str]" = {}  #  var_name → entry_type
@@ -1140,6 +1164,10 @@ class CCodeGenerator:
         # Track variable widths from assignments
         self._track_width_from_assign(stmt)
 
+        # DesignatedInitExpr RHS: { .field = expr, ... }
+        if isinstance(stmt.rhs, DesignatedInitExpr):
+            return self._gen_designated_init(stmt)
+
         # FieldIndexExpr on LHS → switch/case assignment
         if isinstance(stmt.lhs, FieldIndexExpr):
             return self._gen_field_index_assign(stmt)
@@ -1160,6 +1188,49 @@ class CCodeGenerator:
             return f"BITFIELD_SET({base}, {stmt.lhs.hi_bit}, {stmt.lhs.lo_bit}, {rhs});"
 
         return f"{lhs} = {rhs};"
+
+    def _resolve_designated_field_name(self, field_name: str) -> str:
+        """Resolve pseudo-C field alias → real field name, then sanitize for C."""
+        real = _DESIGNATED_FIELD_ALIASES.get(field_name, field_name)
+        return _sanitise_c_name(real)
+
+    def _gen_designated_init(self, stmt: AssignStmt) -> str:
+        """Generate C code for designated field initializer: var = { .field = val, ... }
+
+        Produces:
+            memset(&var, 0, sizeof(var));
+            var.field1 = expr1;
+            var.field2 = expr2;
+            ...
+        """
+        designator: DesignatedInitExpr = stmt.rhs
+        buf: List[str] = []
+
+        # Determine the struct variable name from LHS
+        # LHS is typically: BitSliceExpr(base=IdentifierExpr("TcamAclQosMacKey"), hi=183, lo=0)
+        if isinstance(stmt.lhs, BitSliceExpr) and isinstance(stmt.lhs.base, IdentifierExpr):
+            var_name = stmt.lhs.base.name
+        elif isinstance(stmt.lhs, IdentifierExpr):
+            var_name = stmt.lhs.name
+        else:
+            # Fallback: generate concat-style (shouldn't happen for designated init)
+            lhs_c = self._gen_expr(stmt.lhs)
+            return f"{lhs_c} = {{ /* designated init: {len(designator.items)} fields */ }};"
+
+        # memset to zero first
+        buf.append(f"memset(&{var_name}, 0, sizeof({var_name}));")
+
+        # Generate per-field assignments
+        for item in designator.items:
+            c_field = self._resolve_designated_field_name(item.field)
+            rhs_c = self._gen_expr(item.expr)
+            # If RHS is a BitSliceExpr on a non-struct base, generate BITFIELD_GET
+            if isinstance(item.expr, BitSliceExpr):
+                base_c = self._gen_expr(item.expr.base)
+                rhs_c = f"BITFIELD_GET({base_c}, {item.expr.hi_bit}, {item.expr.lo_bit})"
+            buf.append(f"{var_name}.{c_field} = {rhs_c};")
+
+        return "\n".join(buf)
 
     def _track_width_from_assign(self, stmt: "AssignStmt") -> None:
         """Infer variable bit-width from the assignment statement."""
@@ -1408,6 +1479,10 @@ class CCodeGenerator:
             return self._gen_composite_field(expr)
         if isinstance(expr, ConcatExpr):
             return self._gen_concat(expr)
+        if isinstance(expr, DesignatedInitExpr):
+            # Should be handled by _gen_assign; fallback for standalone use
+            fields = ", ".join(f".{it.field}={self._gen_expr(it.expr)}" for it in expr.items)
+            return f"{{ /* designated: {fields} */ }}"
         if isinstance(expr, FunctionCallExpr):
             return self._gen_func_call(expr)
         if isinstance(expr, MaxMinExpr):
