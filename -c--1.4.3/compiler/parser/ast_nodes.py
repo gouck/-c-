@@ -458,3 +458,19 @@ class TranslationUnit:
     reg_map: Optional[RegMapDef] = None
     globals: List[GlobalVarDecl] = field(default_factory=list)
     structs: List[StructDef] = field(default_factory=list)
+
+
+@dataclass
+class SourceUnit:
+    """A single source file within a multi-file project."""
+    path: str                                    # original file path
+    basename: str                                # just the filename
+    ast: TranslationUnit                         # per-file AST
+
+
+@dataclass
+class ProjectAST:
+    """Multi-file project AST – aggregates all source units."""
+    sources: List[SourceUnit] = field(default_factory=list)
+    reg_map: Optional[RegMapDef] = None
+    header_files: List[str] = field(default_factory=list)

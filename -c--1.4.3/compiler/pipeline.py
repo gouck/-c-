@@ -22,7 +22,7 @@ from compiler.lexer.tab_lexer import TabLexer
 from compiler.lexer.pseudoc_lexer import PseudoCLexer, TokenType
 from compiler.parser.regmap_parser import RegMapParser
 from compiler.parser.pseudoc_parser import PseudoCParser
-from compiler.parser.ast_nodes import TranslationUnit, PseudoCModel, RegMapDef
+from compiler.parser.ast_nodes import TranslationUnit, PseudoCModel, RegMapDef, SourceUnit, ProjectAST
 from compiler.semantic.symbol_table import SymbolTable, SymbolTableBuilder
 from compiler.semantic.type_checker import analyze
 from compiler.codegen.cpp_reg_driver_gen import CRegDriverGenerator
@@ -86,6 +86,14 @@ class CompilerPipeline:
         self.spec_ast: Optional[PseudoCModel] = None
         self.translation_unit: Optional[TranslationUnit] = None
         self.symtab: Optional[SymbolTable] = None
+
+        # ── Multi-file support ──
+        # Per-file ASTs: list of (file_path, PseudoCModel)
+        self._per_file_asts: List[tuple] = []
+        # SourceUnits for project mode
+        self.source_units: List[SourceUnit] = []
+        # ProjectAST (multi-file)
+        self.project_ast: Optional[ProjectAST] = None
 
         # syntax feature flags from .ext files
         self.syntax_features: Dict[str, bool] = {}
@@ -229,24 +237,119 @@ class CompilerPipeline:
         # Merged register map (for symbol table & codegen)
         parser = RegMapParser(self.reg_data)
         self.reg_map = parser.parse()
+
+        # ── Conflict detection: check for duplicate table/register names across reg files ──
+        if len(self._individual_reg_maps) > 1:
+            name_to_files: Dict[str, List[str]] = {}
+            for i, rm in enumerate(self._individual_reg_maps):
+                fname = _os.path.basename(self.reg_paths[i])
+                for t in rm.mem_tables:
+                    name_to_files.setdefault(t.name, []).append(fname)
+                for r in rm.registers:
+                    name_to_files.setdefault(r.name, []).append(fname)
+            conflicts = {n: fs for n, fs in name_to_files.items() if len(fs) > 1}
+            if conflicts:
+                print("ERROR: Duplicate table/register names across reg files:")
+                for name, files in conflicts.items():
+                    print(f"  · {name}  defined in: {', '.join(files)}")
+                raise SystemExit(1)
+
+        # ── Field name validation: first character must be lowercase ──
+        field_errors: List[str] = []
+        for i, rm in enumerate(self._individual_reg_maps):
+            fname = _os.path.basename(self.reg_paths[i]) if i < len(self.reg_paths) else "reg_map"
+            for t in rm.mem_tables:
+                for field in t.fields:
+                    if field.name and field.name[0].isupper():
+                        field_errors.append(
+                            f"  · 字段名 '{field.name}'（表 {t.name}，文件 {fname}）"
+                            f" 首字母必须小写，建议改为 '{field.name[0].lower()}{field.name[1:]}'"
+                        )
+            for r in rm.registers:
+                for field in r.fields:
+                    if field.name and field.name[0].isupper():
+                        field_errors.append(
+                            f"  · 字段名 '{field.name}'（寄存器 {r.name}，文件 {fname}）"
+                            f" 首字母必须小写，建议改为 '{field.name[0].lower()}{field.name[1:]}'"
+                        )
+        if field_errors:
+            print("ERROR: 寄存器字段命名规范错误（首字母必须小写）：")
+            for err in field_errors:
+                print(err)
+            raise SystemExit(1)
+
         if self.verbose and len(self._individual_reg_data) > 1:
             print(f"    Register map (merged): {len(self.reg_map.mem_tables)} tables, "
                   f"{len(self.reg_map.registers)} registers")
 
-        # Pseudo-C → PseudoCModel
+        # Pseudo-C → parse each .c file independently, then merge
+        # First .c file sets the primary ast; additional .c files contribute
         spec_parser = PseudoCParser(self.spec_tokens, syntax_features=self.syntax_features)
         self.spec_ast = spec_parser.parse()
         if self.verbose:
             print(f"    Pseudo-C model: {len(self.spec_ast.processes)} processes, "
                   f"{len(self.spec_ast.functions)} functions")
 
-        # Build TranslationUnit
+        # ── Per-file parsing for multi-file inputs (all modes) ──
+        if len(self.c_files) > 1:
+            self._parse_per_file()
+
+        # Build primary TranslationUnit
         self.translation_unit = TranslationUnit(
             model=self.spec_ast,
             reg_map=self.reg_map,
             globals=self.spec_ast.globals,
             structs=self.spec_ast.structs,
         )
+
+        # Build ProjectAST with SourceUnits
+        self.source_units = []
+        if self._per_file_asts:
+            for fpath, pmodel in self._per_file_asts:
+                basename = _os.path.basename(fpath)
+                tu = TranslationUnit(
+                    model=pmodel,
+                    reg_map=self.reg_map,
+                    globals=pmodel.globals,
+                    structs=pmodel.structs,
+                )
+                self.source_units.append(SourceUnit(path=fpath, basename=basename, ast=tu))
+        if not self.source_units:
+            # Single file: wrap it as a SourceUnit
+            basename = _os.path.basename(self.c_files[0] if self.c_files else "merged.c")
+            self.source_units.append(SourceUnit(
+                path=self.c_files[0] if self.c_files else "",
+                basename=basename,
+                ast=self.translation_unit,
+            ))
+        self.project_ast = ProjectAST(
+            sources=self.source_units,
+            reg_map=self.reg_map,
+            header_files=list(self.h_files),
+        )
+
+    # ==================================================================
+    # Per-file parsing (project mode)
+    # ==================================================================
+
+    def _parse_per_file(self) -> None:
+        """Parse each .c file individually for project mode source tracking."""
+        import os as _os
+        from compiler.lexer.pseudoc_lexer import PseudoCLexer, TokenType
+
+        for cf in self.c_files:
+            with open(cf, "r", encoding="utf-8") as f:
+                text = f.read()
+            text_with_marker = f"/* @8m-file: {_os.path.basename(cf)} */\n{text}"
+            lexer = PseudoCLexer(text_with_marker)
+            tokens = [t for t in lexer.tokenize() if t.type != TokenType.NEWLINE]
+            parser = PseudoCParser(tokens, syntax_features=self.syntax_features)
+            pmodel = parser.parse()
+            self._per_file_asts.append((cf, pmodel))
+            if self.verbose:
+                print(f"    Per-file [{_os.path.basename(cf)}]: "
+                      f"{len(pmodel.processes)} processes, "
+                      f"{len(pmodel.functions)} functions")
 
     # ==================================================================
     # Phase 3 – Semantic analysis
@@ -326,27 +429,59 @@ class CompilerPipeline:
         self._output_subdir = out_subdir
 
         # ── determine output names from source files ──
-        reg_stem = _file_stem(self.reg_path) if self.reg_path else "tinyReg"
-        spec_base = _os.path.basename(self.spec_path) if not self.project_mode else "merged.c"
-        drv_h_name = f"{reg_stem}.h"
-        drv_c_name = f"{reg_stem}.c"
+        reg_stems = [_file_stem(rp) for rp in self.reg_paths]
+        drv_headers = [f"{rs}.h" for rs in reg_stems] if reg_stems else ["tinyReg.h"]
+
+        # ── build generated_prototypes.h ──
+        proto_lines: List[str] = []
+        proto_lines.append("/* Auto-generated function/process prototypes */")
+        proto_lines.append("#ifndef _GENERATED_PROTOTYPES_H_")
+        proto_lines.append("#define _GENERATED_PROTOTYPES_H_")
+        proto_lines.append("#include <stdint.h>")
+        proto_lines.append("")
+        proto_lines.append("/* Shared macros */")
+        proto_lines.append("#define FIELD_INDEX_GET(parent, field, idx) \\")
+        proto_lines.append("    ((idx) == 0 ? (parent).field##0 : \\")
+        proto_lines.append("     (idx) == 1 ? (parent).field##1 : \\")
+        proto_lines.append("     (idx) == 2 ? (parent).field##2 : \\")
+        proto_lines.append("     (parent).field##3)")
+        proto_lines.append("")
+        proto_lines.append("static inline uint32_t hash1(uint32_t v) { return v % 512; }")
+        proto_lines.append('#define Max(a, b) ((a) > (b) ? (a) : (b))')
+        proto_lines.append('#define Max3(a, b, c) Max(Max(a, b), c)')
+        proto_lines.append("")
+        proto_lines.append("#ifdef __cplusplus")
+        proto_lines.append('extern "C" {')
+        proto_lines.append("#endif")
+        if self.spec_ast:
+            for func in self.spec_ast.functions:
+                proto_lines.append(f"void {func.name}();")
+            for proc in self.spec_ast.processes:
+                proto_lines.append(f"void {proc.name}_tick();")
+        proto_lines.append("#ifdef __cplusplus")
+        proto_lines.append("}")
+        proto_lines.append("#endif")
+        proto_lines.append("")
+        proto_lines.append("#endif /* _GENERATED_PROTOTYPES_H_ */")
+        generated_prototypes = "\n".join(proto_lines)
 
         # ── generate CCodeGenerator ──
         codegen = CCodeGenerator(self.translation_unit, self.symtab,
                                  syntax_features=self.syntax_features,
-                                 drv_header=drv_h_name)
+                                 drv_header=drv_headers[0],
+                                 drv_headers=drv_headers)
 
         # ================================================================
-        #  MODE 1: single file (default)
+        #  MODE 1: single file  OR  merge-only
         # ================================================================
         if not self.project_mode or self.merge_only:
-            # -- reg driver files --
+            # -- reg driver files (single reg, use merged map) --
             drv_gen = CRegDriverGenerator(self.reg_map)
-            reg_h = drv_gen.generate_header(guard_suffix=reg_stem)
-            reg_c = drv_gen.generate_source(header_name=reg_stem)
+            reg_h = drv_gen.generate_header(guard_suffix=reg_stems[0] if reg_stems else "tinyReg")
+            reg_c = drv_gen.generate_source(header_name=reg_stems[0] if reg_stems else "tinyReg")
 
-            h_path = _os.path.join(out_subdir, drv_h_name)
-            c_path = _os.path.join(out_subdir, drv_c_name)
+            h_path = _os.path.join(out_subdir, drv_headers[0])
+            c_path = _os.path.join(out_subdir, f"{reg_stems[0]}.c" if reg_stems else "tinyReg.c")
             with open(h_path, "w", encoding="utf-8") as f:
                 f.write(reg_h)
             with open(c_path, "w", encoding="utf-8") as f:
@@ -355,7 +490,7 @@ class CompilerPipeline:
                 print(f"    {h_path} ({len(reg_h)} bytes)")
                 print(f"    {c_path} ({len(reg_c)} bytes)")
 
-            # -- reg_drv_common.h (if referenced) --
+            # -- reg_drv_common.h --
             common_path = _os.path.join(out_subdir, "reg_drv_common.h")
             if "reg_drv_common.h" in reg_h:
                 common_h = self._gen_common_header()
@@ -364,20 +499,30 @@ class CompilerPipeline:
                 if self.verbose:
                     print(f"    {common_path} (shared macros)")
 
-            # -- main C file (keep spec basename) --
             if self.merge_only:
-                spec_base = "merged.c"
-            elif self.project_mode:
-                spec_base = "merged.c"
-            main_code = codegen.generate()
-            out_path = _os.path.join(out_subdir, spec_base)
-            with open(out_path, "w", encoding="utf-8") as f:
-                f.write(main_code)
-            if self.verbose:
-                print(f"    {out_path} ({len(main_code)} bytes)")
+                # 合并模式：所有 .c 合成一个 merged.c
+                main_code = codegen.generate()
+                out_path = _os.path.join(out_subdir, "merged.c")
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(main_code)
+                if self.verbose:
+                    print(f"    {out_path} ({len(main_code)} bytes)")
+            else:
+                # 单文件模式：只输出 1 个 .c
+                su = self.source_units[0] if self.source_units else None
+                if su:
+                    per_file_code = codegen.generate_source_single(su.ast, su.basename)
+                else:
+                    per_file_code = codegen.generate()
+                spec_base = _os.path.basename(self.spec_path) if self.spec_path else "output.c"
+                out_path = _os.path.join(out_subdir, spec_base)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(per_file_code)
+                if self.verbose:
+                    print(f"    {out_path} ({len(per_file_code)} bytes)")
 
         # ================================================================
-        #  MODE 2: project mode (include/ + src/)
+        #  MODE 2: project mode (include/ + src/) with per-file output
         # ================================================================
         if self.project_mode and not self.merge_only:
             inc_dir = _os.path.join(out_subdir, "include")
@@ -385,45 +530,54 @@ class CompilerPipeline:
             _os.makedirs(inc_dir, exist_ok=True)
             _os.makedirs(src_dir, exist_ok=True)
 
-            # -- reg driver files in include/ and src/ --
-            drv_gen = CRegDriverGenerator(self.reg_map)
-            reg_h = drv_gen.generate_header(guard_suffix=reg_stem)
-            reg_c = drv_gen.generate_source(header_name=reg_stem)
-
-            with open(_os.path.join(inc_dir, drv_h_name), "w", encoding="utf-8") as f:
-                f.write(reg_h)
-            with open(_os.path.join(src_dir, drv_c_name), "w", encoding="utf-8") as f:
-                f.write(reg_c)
-
             # -- reg_drv_common.h --
-            if "reg_drv_common.h" in reg_h:
-                common_h = self._gen_common_header()
-                with open(_os.path.join(inc_dir, "reg_drv_common.h"), "w", encoding="utf-8") as f:
-                    f.write(common_h)
+            common_h = self._gen_common_header()
+            with open(_os.path.join(inc_dir, "reg_drv_common.h"), "w", encoding="utf-8") as f:
+                f.write(common_h)
 
-            # -- spec .h files in include/ --
-            for hf in self.h_files:
-                h_base = _os.path.basename(hf)
-                with open(hf, "r", encoding="utf-8") as src_f:
-                    h_content = src_f.read()
-                with open(_os.path.join(inc_dir, h_base), "w", encoding="utf-8") as dst_f:
-                    dst_f.write(f"/* @8m-file: {h_base} */\n{h_content}")
+            # -- generated_prototypes.h --
+            with open(_os.path.join(inc_dir, "generated_prototypes.h"), "w", encoding="utf-8") as f:
+                f.write(generated_prototypes)
 
-            # -- spec .c files in src/ --
-            for cf in self.c_files:
-                c_base = _os.path.basename(cf)
-                # For each .c file, we need per-file codegen
-                # For now, generate merged code and place under first .c name
-                main_code = codegen.generate()
-                with open(_os.path.join(src_dir, c_base), "w", encoding="utf-8") as f:
-                    f.write(main_code)
+            # -- Per-register driver files (use individual reg maps) --
+            for i, rp in enumerate(self.reg_paths):
+                rstem = _file_stem(rp)
+                # Use individual reg map if available, else merged
+                reg_map_for_file = self._individual_reg_maps[i] if i < len(self._individual_reg_maps) else self.reg_map
+                drv_gen = CRegDriverGenerator(reg_map_for_file)
+                reg_h = drv_gen.generate_header(guard_suffix=rstem)
+                reg_c = drv_gen.generate_source(header_name=rstem)
+                with open(_os.path.join(inc_dir, f"{rstem}.h"), "w", encoding="utf-8") as f:
+                    f.write(reg_h)
+                with open(_os.path.join(src_dir, f"{rstem}.c"), "w", encoding="utf-8") as f:
+                    f.write(reg_c)
+
+            # -- Header files: do NOT copy raw DSL .h to include/
+            #    (they contain pseudo-C types like uint3/uint48 that aren't valid C)
+            #    Struct/type definitions are generated by codegen inline.
+            #    Only pass basenames for codegen to reference if needed.
+            h_basenames: List[str] = []  # not included since structs are codegen'd
+
+            # -- Per-spec .c files in src/ --
+            for su in self.source_units:
+                per_file_code = codegen.generate_source(su.ast, su.basename,
+                    h_basenames=h_basenames)
+                out_c_path = _os.path.join(src_dir, su.basename)
+                with open(out_c_path, "w", encoding="utf-8") as f:
+                    f.write(per_file_code)
 
             # -- Makefile --
             self._gen_makefile(out_subdir)
 
             if self.verbose:
-                print(f"    Project: {inc_dir}/  ({len(_os.listdir(inc_dir))} files)")
-                print(f"    Project: {src_dir}/  ({len(_os.listdir(src_dir))} files)")
+                inc_files = _os.listdir(inc_dir)
+                src_files = _os.listdir(src_dir)
+                print(f"    Project: include/  ({len(inc_files)} files)")
+                for fn in sorted(inc_files):
+                    print(f"      {fn}")
+                print(f"    Project: src/  ({len(src_files)} files)")
+                for fn in sorted(src_files):
+                    print(f"      {fn}")
 
     @staticmethod
     def _gen_common_header() -> str:
@@ -436,13 +590,22 @@ class CompilerPipeline:
 
     @staticmethod
     def _gen_makefile(out_dir: str) -> None:
-        mf = os.path.join(out_dir, "Makefile")
+        import os as _os
+        src_dir = _os.path.join(out_dir, "src")
+        src_files = sorted(_os.listdir(src_dir)) if _os.path.isdir(src_dir) else []
+        src_objs = [fn.replace(".c", ".o") for fn in src_files if fn.endswith(".c")]
+        mf = _os.path.join(out_dir, "Makefile")
         with open(mf, "w", encoding="utf-8") as f:
             f.write("CC = gcc\n")
             f.write("CFLAGS = -std=c11 -Wall -Wextra -Iinclude\n\n")
+            f.write(f"OBJS = {' '.join(src_objs)}\n\n")
             f.write("all: output\n\n")
-            f.write("output: src/*.c src/*.c\n")
+            f.write("output: $(OBJS)\n")
             f.write('\t$(CC) $(CFLAGS) -o $@ $^\n\n')
+            for obj in src_objs:
+                src = obj.replace(".o", ".c")
+                f.write(f"{obj}: src/{src}\n")
+                f.write(f'\t$(CC) $(CFLAGS) -c -o $@ $<\n\n')
             f.write("clean:\n")
-            f.write('\trm -f output\n')
+            f.write('\trm -f $(OBJS) output\n')
             f.write("\n.PHONY: all clean\n")

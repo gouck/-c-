@@ -90,6 +90,25 @@ def _resolve_spec_files(spec_dir: str) -> Tuple[List[str], List[str]]:
     return h_files, all_c
 
 
+def _resolve_spec_files_from_args(spec_args: List[str]) -> List[str]:
+    """Resolve --spec arguments to a flat list of .c file paths.
+
+    Each argument can be:
+      - a single .c file → added directly
+      - a directory → all *.c files inside are added (sorted)
+    """
+    files: List[str] = []
+    for arg in spec_args:
+        if os.path.isdir(arg):
+            found = sorted(glob.glob(os.path.join(arg, "*.c")))
+            if not found:
+                print(f"Warning: no .c files found in {arg}")
+            files.extend(found)
+        else:
+            files.append(arg)
+    return files
+
+
 def _is_project_mode(spec_path: str) -> bool:
     """Detect if spec_path is a directory (project mode) or file (single mode)."""
     return os.path.isdir(spec_path)
@@ -121,18 +140,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--merge-only",
         action="store_true",
         default=False,
-        help="(Project mode) merge all files into single output.c (方案A兼容)",
+        help="Merge all files into single output.c",
     )
 
-    # Positional arguments
+    # spec files: positional (backward compat) + --spec (multi-file)
     parser.add_argument(
         "spec_file",
+        nargs="?",
+        default=None,
         help="Pseudo-C source file (single mode) or project directory (--project mode)",
     )
     parser.add_argument(
+        "--spec",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional pseudo-C .c file or directory. Repeatable.",
+    )
+
+    # reg files: positional + --reg
+    parser.add_argument(
         "reg_files",
-        nargs="+",
+        nargs="*",
+        default=[],
         help="tinyReg.txt file(s) and/or directory(ies) of .txt files",
+    )
+    parser.add_argument(
+        "--reg",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional register .txt file or directory. Repeatable.",
     )
 
     # Optional arguments
@@ -163,62 +201,92 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
-    reg_files = _resolve_reg_files(args.reg_files)
+    # Resolve all reg files: positional reg_files + --reg
+    reg_files = _resolve_reg_files(args.reg_files + args.reg)
     if not reg_files:
         print("Error: no register files found.")
         return 1
 
-    # 判断模式
-    project_mode = args.project or _is_project_mode(args.spec_file)
-
     # Resolve explicit --header arguments
     explicit_headers = _resolve_header_files(args.header)
 
-    print("8m Compiler v0.3.0")
+    # Determine spec files
+    project_mode = args.project
+    spec_from_pos = args.spec_file  # positional spec_file (single file or dir)
+    spec_from_flag = _resolve_spec_files_from_args(args.spec)
+
+    if spec_from_pos and _is_project_mode(spec_from_pos):
+        project_mode = True
+
+    print("8m Compiler v0.4.0")
     if project_mode:
-        project_h, c_files = _resolve_spec_files(args.spec_file)
-        if not c_files:
+        spec_dir = spec_from_pos if spec_from_pos else "."
+        project_h, c_files_from_dir = _resolve_spec_files(spec_dir)
+        if not c_files_from_dir and not spec_from_flag:
             print("Error: no .c files found in project directory.")
             return 1
-        # Merge: project priority headers first, then explicit, then rest
+        # Merge: directory .c files + --spec files, dedup
+        c_files = list(dict.fromkeys(c_files_from_dir + spec_from_flag))
+        # Merge headers: project priority first, then explicit, then rest
         priority = [h for h in project_h if os.path.basename(h) in ("globals.h", "types.h")]
         rest = [h for h in project_h if h not in priority]
         h_files = _merge_h_files(priority, explicit_headers, rest)
-        print(f"  Mode         : project ({len(h_files)} .h + {len(c_files)} .c)")
+        if spec_from_pos:
+            spec_path_for_pipeline = spec_from_pos  # directory
+        else:
+            spec_path_for_pipeline = c_files[0] if c_files else "."
+        print(f"  Mode         : project ({len(c_files)} .c + {len(h_files)} .h)")
         if args.verbose:
             for hf in h_files:
                 src = "(project)" if hf in project_h else "(explicit)"
-                if hf in explicit_headers and hf in project_h:
-                    src = "(both)"
                 print(f"    H: {hf}  {src}")
             for cf in c_files:
                 print(f"    C: {cf}")
     else:
-        # 单文件模式：自动查找同名 .h 文件
-        spec_base = os.path.splitext(args.spec_file)[0]
+        # Single-file mode: merge positional + --spec files
+        if spec_from_pos:
+            c_files = list(dict.fromkeys([spec_from_pos] + spec_from_flag))
+        else:
+            c_files = spec_from_flag
+        if not c_files:
+            print("Error: no spec file specified. Use positional arg or --spec.")
+            return 1
+        # ── mode boundary: single mode accepts only 1 .c ──
+        if len(c_files) > 1 and not args.merge_only:
+            print("Error: multiple spec .c files require --project or --merge-only.")
+            print("       single mode accepts only one spec .c file.")
+            return 1
+        spec_path_for_pipeline = c_files[0]
+
+        # Auto-detect .h from spec file
+        spec_base = os.path.splitext(spec_path_for_pipeline)[0]
         auto_h = spec_base + ".h"
         auto_headers = [auto_h] if os.path.isfile(auto_h) else []
         if auto_headers and args.verbose:
             print(f"    Auto-detected .h: {auto_h}")
-        # Merge: explicit --header first, then auto
         h_files = _merge_h_files(explicit_headers, auto_headers)
-        c_files = [args.spec_file]
         print(f"  Mode         : single file")
-        print(f"  Spec file    : {args.spec_file}")
+        print(f"  Spec file    : {spec_path_for_pipeline}")
         if args.verbose and explicit_headers:
             print(f"    Explicit headers: {len(explicit_headers)}")
 
+    print(f"  Header(s)    : {len(h_files)} file(s)")
+    for hf in h_files[:5]:
+        print(f"    - {hf}")
+    if len(h_files) > 5:
+        print(f"    ... and {len(h_files)-5} more")
     print(f"  Register file(s): {len(reg_files)} file(s)")
-    if len(reg_files) <= 5:
-        for rf in reg_files:
-            print(f"    - {rf}")
+    for rf in reg_files[:5]:
+        print(f"    - {rf}")
+    if len(reg_files) > 5:
+        print(f"    ... and {len(reg_files)-5} more")
     print(f"  Output dir  : {args.output_dir}")
     print(f"  Target      : {args.target}")
     print(f"  Verbose     : {args.verbose}")
 
     from compiler.pipeline import CompilerPipeline
     pipeline = CompilerPipeline(
-        spec_path=args.spec_file,
+        spec_path=spec_path_for_pipeline,
         reg_paths=reg_files,
         output_dir=args.output_dir,
         target=args.target,

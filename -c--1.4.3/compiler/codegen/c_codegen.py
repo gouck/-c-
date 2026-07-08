@@ -131,11 +131,13 @@ class CCodeGenerator:
 
     def __init__(self, ast: TranslationUnit, symbol_table: SymbolTable,
                  syntax_features: Optional[Dict[str, bool]] = None,
-                 drv_header: str = "reg_drv.h") -> None:
+                 drv_header: str = "reg_drv.h",
+                 drv_headers: Optional[List[str]] = None) -> None:
         self.ast = ast
         self.symtab = symbol_table
         self.syntax_features: Dict[str, bool] = syntax_features or {}
         self.drv_header: str = drv_header
+        self.drv_headers: List[str] = drv_headers or [drv_header]
         self._indent_level: int = 0
         # per-process state tracking for nested-while FSMs
         self._process_vars: Dict[str, str] = {}
@@ -396,89 +398,137 @@ class CCodeGenerator:
         for proc in self.ast.model.processes:
             scan_stmt(proc)
 
-    def generate(self) -> str:
-        """Return the complete .c file as a string."""
-        # Pre-scan to collect variable bit-widths before code generation
-        self._pre_scan_var_widths()
-
-        buf: List[str] = []
-
-        # headers
-        buf.append(f'#include "{self.drv_header}"')
-        buf.append("#include <stdint.h>")
-        buf.append("#include <string.h>")
-        buf.append("")
-        buf.append("/* =================================================== */")
-        buf.append("/*  8m auto-generated C code                             */")
-        buf.append("/* =================================================== */")
-        buf.append("")
-        buf.append("")
+    def _emit_shared_macros(self, buf: List[str]) -> None:
+        """Emit FIELD_INDEX_GET, hash1, Max, Max3 shared macros."""
         buf.append("#define FIELD_INDEX_GET(parent, field, idx) \\")
         buf.append("    ((idx) == 0 ? (parent).field##0 : \\")
         buf.append("     (idx) == 1 ? (parent).field##1 : \\")
         buf.append("     (idx) == 2 ? (parent).field##2 : \\")
         buf.append("     (parent).field##3)")
         buf.append("")
-        buf.append("/* External placeholder functions */")
         buf.append("static inline uint32_t hash1(uint32_t v) { return v % 512; }")
         buf.append('#define Max(a, b) ((a) > (b) ? (a) : (b))')
         buf.append('#define Max3(a, b, c) Max(Max(a, b), c)')
-        # ── Runtime I/O layer (testbench-observable) ──
-        buf.append("/* ===== Runtime I/O (testbench-observable) ===== */")
-        buf.append("#ifndef TB_PACKET_MAX_LEN")
-        buf.append("#define TB_PACKET_MAX_LEN 2048")
-        buf.append("#endif")
         buf.append("")
-        buf.append("uint8_t tb_last_enqueue_packet[TB_PACKET_MAX_LEN];")
-        buf.append("int tb_last_enqueue_len = 0;")
-        buf.append("int tb_enqueue_count = 0;")
+
+    # ==================================================================
+    # Runtime I/O (split for multi-file projects)
+    # ==================================================================
+
+    def generate_runtime_io_h(self) -> str:
+        """No-op: runtime_io layer removed (primitives are comment-only)."""
+        return "/* runtime_io.h — not generated (primitives are comment-only) */\n"
+
+    def generate_runtime_io_c(self) -> str:
+        """No-op: runtime_io layer removed."""
+        return "/* runtime_io.c — not generated (primitives are comment-only) */\n"
+
+    def generate_source_single(self, translation_unit, basename: str = "") -> str:
+        """Generate a standalone per-file .c with inline runtime I/O.
+
+        For single-file mode with multiple .c inputs: each output .c is
+        self-contained with its own runtime_io definitions.
+        """
+        saved_ast = self.ast
+        saved_symtab = self.symtab
+        try:
+            self.ast = translation_unit
+            if self.symtab is None:
+                from compiler.semantic.symbol_table import SymbolTable
+                self.symtab = SymbolTable()
+            return self._generate_body(is_project_file=False, basename=basename)
+        finally:
+            self.ast = saved_ast
+            self.symtab = saved_symtab
+
+    def generate_source(self, translation_unit, basename: str = "",
+                         h_basenames: Optional[List[str]] = None) -> str:
+        """Generate per-file C code (without runtime I/O definitions).
+
+        For project mode: each .c file gets its own code including
+        #include \"runtime_io.h\" instead of inline runtime definitions.
+        Includes all reg headers and user .h headers.
+        """
+        saved_ast = self.ast
+        saved_symtab = self.symtab
+        try:
+            self.ast = translation_unit
+            if self.symtab is None:
+                from compiler.semantic.symbol_table import SymbolTable
+                self.symtab = SymbolTable()
+            return self._generate_body(is_project_file=True, basename=basename,
+                                       h_basenames=h_basenames or [])
+        finally:
+            self.ast = saved_ast
+            self.symtab = saved_symtab
+
+    def generate(self) -> str:
+        """Return the complete .c file for single-file / merge-only mode."""
+        return self._generate_body(is_project_file=False)
+
+    def _generate_body(self, is_project_file: bool = False, basename: str = "",
+                        h_basenames: Optional[List[str]] = None) -> str:
+        """Internal: generate the body of a .c file.
+
+        Args:
+            is_project_file: If True, use #include \"runtime_io.h\" instead of
+                             inline runtime I/O definitions.
+            basename: Source file basename for the header comment.
+            h_basenames: List of .h filenames to include (project mode).
+        """
+        self._pre_scan_var_widths()
+
+        buf: List[str] = []
+
+        # Header comment
+        if basename:
+            buf.append(f"/* @8m-file: {basename} */")
+        buf.append("/* =================================================== */")
+        buf.append("/*  8m auto-generated C code                             */")
+        buf.append("/* =================================================== */")
         buf.append("")
-        buf.append("uint8_t tb_last_send_packet[TB_PACKET_MAX_LEN];")
-        buf.append("int tb_last_send_len = 0;")
-        buf.append("int tb_send_count = 0;")
-        buf.append("")
-        buf.append("uint64_t tb_delay_cycles = 0;")
-        buf.append("")
-        buf.append("void tb_runtime_clear(void) {")
-        buf.append("    memset(tb_last_enqueue_packet, 0, sizeof(tb_last_enqueue_packet));")
-        buf.append("    memset(tb_last_send_packet, 0, sizeof(tb_last_send_packet));")
-        buf.append("    tb_last_enqueue_len = 0;")
-        buf.append("    tb_last_send_len = 0;")
-        buf.append("    tb_enqueue_count = 0;")
-        buf.append("    tb_send_count = 0;")
-        buf.append("    tb_delay_cycles = 0;")
-        buf.append("}")
-        buf.append("")
-        buf.append("void enqueue_packet(void *pkt, int len) {")
-        buf.append("    if (!pkt || len < 0) return;")
-        buf.append("    if (len > TB_PACKET_MAX_LEN) len = TB_PACKET_MAX_LEN;")
-        buf.append("    memcpy(tb_last_enqueue_packet, pkt, len);")
-        buf.append("    tb_last_enqueue_len = len;")
-        buf.append("    tb_enqueue_count++;")
-        buf.append("}")
-        buf.append("")
-        buf.append("void send_packet(void *pkt, int len) {")
-        buf.append("    if (!pkt || len < 0) return;")
-        buf.append("    if (len > TB_PACKET_MAX_LEN) len = TB_PACKET_MAX_LEN;")
-        buf.append("    memcpy(tb_last_send_packet, pkt, len);")
-        buf.append("    tb_last_send_len = len;")
-        buf.append("    tb_send_count++;")
-        buf.append("}")
-        buf.append("")
-        buf.append("void delay_cycles(uint32_t cycles) {")
-        buf.append("    tb_delay_cycles += cycles;")
-        buf.append("}")
-        buf.append("")
-        buf.append("/* Global packet buffer */")
-        buf.append("extern uint8_t PacketByte[512];")
-        buf.append("")
-        buf.append("static inline uint64_t _concat_range(uint32_t s, uint32_t e) {")
-        buf.append("    uint64_t result = 0;")
-        buf.append("    for (uint32_t i = s; i <= e; i++)")
-        buf.append("        result = (result << 8) | PacketByte[i];")
-        buf.append("    return result;")
-        buf.append("}")
-        buf.append("")
+
+        if is_project_file:
+            buf.append('#include "reg_drv_common.h"')
+            buf.append('#include "generated_prototypes.h"')
+            for dh in self.drv_headers:
+                buf.append(f'#include "{dh}"')
+            for hb in (h_basenames or []):
+                buf.append(f'#include "{hb}"')
+            buf.append("#include <stdint.h>")
+            buf.append("#include <string.h>")
+            buf.append("")
+            buf.append("/* Global packet buffer */")
+            buf.append("extern uint8_t PacketByte[512];")
+            buf.append("")
+            buf.append("static inline uint64_t _concat_range(uint32_t s, uint32_t e) {")
+            buf.append("    uint64_t result = 0;")
+            buf.append("    for (uint32_t i = s; i <= e; i++)")
+            buf.append("        result = (result << 8) | PacketByte[i];")
+            buf.append("    return result;")
+            buf.append("}")
+            buf.append("")
+        else:
+            # Single/merge mode: include everything inline
+            buf.append(f'#include "{self.drv_header}"')
+            buf.append("#include <stdint.h>")
+            buf.append("#include <string.h>")
+            buf.append("")
+            buf.append("/* =================================================== */")
+            buf.append("/*  8m auto-generated C code                             */")
+            buf.append("/* =================================================== */")
+            buf.append("")
+            self._emit_shared_macros(buf)
+            buf.append("/* Global packet buffer */")
+            buf.append("extern uint8_t PacketByte[512];")
+            buf.append("")
+            buf.append("static inline uint64_t _concat_range(uint32_t s, uint32_t e) {")
+            buf.append("    uint64_t result = 0;")
+            buf.append("    for (uint32_t i = s; i <= e; i++)")
+            buf.append("        result = (result << 8) | PacketByte[i];")
+            buf.append("    return result;")
+            buf.append("}")
+            buf.append("")
 
         # structs
         if hasattr(self.ast, 'structs') and self.ast.structs:
@@ -1645,8 +1695,8 @@ class CCodeGenerator:
     # ------------------------------------------------------------------
 
     def _gen_delay(self, stmt: DelayStmt) -> str:
-        cycles = self._gen_expr(stmt.cycles)
-        return f"delay_cycles({cycles});"
+        cycles_txt = self._gen_expr(stmt.cycles)
+        return f"/* Delay( {cycles_txt} ); */"
 
     # ------------------------------------------------------------------
     # 硬件原语
@@ -1657,37 +1707,7 @@ class CCodeGenerator:
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
         src = self._gen_expr(stmt.source)
-        src_w = self._get_bit_width(stmt.source)
-
-        # Determine number of bytes to write from target range if possible
-        num_bytes: Optional[int] = None
-        if isinstance(stmt.from_byte, IntLiteral) and isinstance(stmt.to_byte, IntLiteral):
-            num_bytes = stmt.to_byte.value - stmt.from_byte.value + 1
-
-        # If source width unknown, infer from target byte range
-        if src_w is None:
-            if num_bytes is not None:
-                src_w = num_bytes * 8
-            else:
-                # Last resort: use byte_count expression * 8 via a temp approach
-                src_w = 32  # safe default for common cases
-                num_bytes = 4
-
-        if num_bytes is None:
-            num_bytes = max(1, (src_w + 7) // 8)
-
-        # Always generate byte-by-byte in network order (MSB first) — NO memcpy
-        lines = ["{"]
-        for i in range(num_bytes):
-            shift = src_w - (i + 1) * 8
-            if shift >= 0:
-                lines.append(f"    {target}[({fb})+{i}] = (uint8_t)(({src} >> {shift}) & 0xFF);")
-            elif shift > -8:
-                lines.append(f"    {target}[({fb})+{i}] = (uint8_t)(({src} << {-shift}) & 0xFF);")
-            else:
-                lines.append(f"    {target}[({fb})+{i}] = 0;")
-        lines.append("}")
-        return "\n".join(lines)
+        return f"/* Replace {target}[{fb}] to {target}[{tb}] using {src}; */"
 
     def _is_simple_lvalue(self, expr: Expr) -> bool:
         """Check if an expression can have its address taken."""
@@ -1710,58 +1730,23 @@ class CCodeGenerator:
         return True
 
     def _gen_insert(self, stmt: InsertStmt) -> str:
-        target = self._gen_expr(stmt.target)
-        pos = self._gen_expr(stmt.position)
         val = self._gen_expr(stmt.value)
-        val_w = self._get_bit_width(stmt.value)
-        if val_w is None:
-            val_w = 32  # default: 32-bit values like newVlanTag
-        val_bytes = max(1, (val_w + 7) // 8)
-
-        # Insert AFTER position → write starts at pos+1
-        insert_pos = f"({pos})+1"
-
-        lines = []
-        # memmove to make space: shift bytes from insert_pos rightward by val_bytes
-        lines.append(f"memmove(&({target})[{insert_pos}+{val_bytes}], &({target})[{insert_pos}], "
-                     f"piPktLength-({insert_pos}));")
-        # byte-by-byte write in network order (MSB first)
-        for i in range(val_bytes):
-            shift = val_w - (i + 1) * 8
-            if shift >= 0:
-                lines.append(f"{target}[{insert_pos}+{i}] = (uint8_t)(({val} >> {shift}) & 0xFF);")
-            else:
-                lines.append(f"{target}[{insert_pos}+{i}] = 0;")
-        # Update packet length
-        lines.append(f"piPktLength += {val_bytes};")
-        return "\n".join(lines)
+        pos = self._gen_expr(stmt.position)
+        target = self._gen_expr(stmt.target)
+        return f"/* Insert {val} after {target}[{pos}]; */"
 
     def _gen_remove(self, stmt: RemoveStmt) -> str:
         target = self._gen_expr(stmt.target)
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
-        # Determine remove length (bytes to delete)
-        remove_len: Optional[int] = None
-        if isinstance(stmt.from_byte, IntLiteral) and isinstance(stmt.to_byte, IntLiteral):
-            remove_len = stmt.to_byte.value - stmt.from_byte.value + 1
-        if remove_len is None:
-            remove_len_expr = f"({tb})-({fb})+1"
-        else:
-            remove_len_expr = str(remove_len)
-        return (
-            f"memmove(&({target})[{fb}], &({target})[({tb})+1], "
-            f"piPktLength-({tb})-1);\n"
-            f"piPktLength -= {remove_len_expr};"
-        )
+        return f"/* remove {target}[{fb}] ... {target}[{tb}]; */"
 
     def _gen_enqueue(self, stmt: EnqueueStmt) -> str:
-        return 'enqueue_packet(PacketByte, piPktLength);'
+        return '/* Enqueue PacketByte with updated header waiting for outgoing; */'
 
     def _gen_send(self, stmt: SendStmt) -> str:
-        """Generate send_packet with a local buffer built from concat parts."""
-        if not isinstance(stmt.expr, ConcatExpr):
-            return 'send_packet(NULL, 0); /* unknown send format */'
-        return self._gen_send_packet_buffer(stmt.expr)
+        """Comment-only: send ... packet {...}; preserved as-is."""
+        return '/* send packet { ... }; */'
 
     def _gen_send_packet_buffer(self, concat: "ConcatExpr") -> str:
         """Build a local uint8_t buffer from concat parts, then send_packet.

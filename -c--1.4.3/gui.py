@@ -208,12 +208,12 @@ class CompilerGUI:
     # ==================================================================
 
     def _browse_spec(self) -> None:
-        path = filedialog.askopenfilename(
-            title="选择 Spec 文件",
+        paths = filedialog.askopenfilenames(
+            title="选择 Spec 文件（可多选）",
             filetypes=[("C/伪C 文件", "*.c *.txt"), ("所有文件", "*.*")]
         )
-        if path:
-            self._spec_var.set(os.path.normpath(path))
+        if paths:
+            self._spec_var.set(";".join(os.path.normpath(p) for p in paths))
             self._on_auto_header()
 
     def _browse_spec_dir(self) -> None:
@@ -223,12 +223,17 @@ class CompilerGUI:
             self._mode_var.set("project")
 
     def _browse_reg(self) -> None:
-        path = filedialog.askopenfilename(
-            title="选择 Reg 文件",
+        paths = filedialog.askopenfilenames(
+            title="选择 Reg 文件（可多选）",
             filetypes=[("TXT 文件", "*.txt"), ("所有文件", "*.*")]
         )
-        if path:
-            self._reg_var.set(os.path.normpath(path))
+        if paths:
+            current = self._reg_var.get().strip()
+            new = ";".join(os.path.normpath(p) for p in paths)
+            if current:
+                self._reg_var.set(current + ";" + new)
+            else:
+                self._reg_var.set(new)
 
     def _browse_reg_dir(self) -> None:
         path = filedialog.askdirectory(title="选择 Reg 目录（含 .txt）")
@@ -240,13 +245,18 @@ class CompilerGUI:
                 self._reg_var.set(os.path.normpath(path))
 
     def _browse_header(self) -> None:
-        path = filedialog.askopenfilename(
-            title="选择 Header 文件",
+        paths = filedialog.askopenfilenames(
+            title="选择 Header 文件（可多选）",
             filetypes=[("Header 文件", "*.h"), ("所有文件", "*.*")]
         )
-        if path:
+        if paths:
             self._auto_hdr_var.set(False)
-            self._header_var.set(os.path.normpath(path))
+            current = self._header_var.get().strip()
+            new = ";".join(os.path.normpath(p) for p in paths)
+            if current:
+                self._header_var.set(current + ";" + new)
+            else:
+                self._header_var.set(new)
 
     def _browse_header_dir(self) -> None:
         path = filedialog.askdirectory(title="选择 Header 目录")
@@ -413,18 +423,44 @@ class CompilerGUI:
                     elif h:
                         h_files.append(h)
         else:
-            spec_base = os.path.splitext(spec)[0]
-            auto_h = spec_base + ".h"
-            if os.path.isfile(auto_h):
-                h_files.append(auto_h)
+            # Auto-detect .h for each spec file
+            spec_parts = [s.strip() for s in spec.replace("\n", ";").split(";") if s.strip()]
+            for sp in spec_parts:
+                if os.path.isfile(sp):
+                    spec_base = os.path.splitext(sp)[0]
+                    auto_h = spec_base + ".h"
+                    if os.path.isfile(auto_h) and auto_h not in h_files:
+                        h_files.append(auto_h)
 
-        # 解析 spec 文件列表
+        # 解析 spec 文件列表（分号或换行分隔，支持目录展开）
+        spec_parts = [s.strip() for s in spec.replace("\n", ";").split(";") if s.strip()]
         if project_mode:
-            hd, cf = _resolve_spec_files_gui(spec)
+            # spec path is a directory
+            spec_dir = spec_parts[0] if spec_parts else "."
+            hd, cf = _resolve_spec_files_gui(spec_dir)
             h_files = list(dict.fromkeys(h_files + hd))  # dedup
             c_files = cf
         else:
-            c_files = [spec]
+            c_files = []
+            for sp in spec_parts:
+                if os.path.isdir(sp):
+                    c_files.extend(sorted(_glob.glob(os.path.join(sp, "*.c"))))
+                else:
+                    c_files.append(sp)
+        if not c_files:
+            messagebox.showwarning("输入不完整", "未找到任何 .c 文件。")
+            return
+
+        # ── 模式边界检查 ──
+        if mode == "single" and len(c_files) > 1:
+            messagebox.showwarning(
+                "单文件模式限制",
+                "单文件模式只能选择一个伪代码 C 文件。\n"
+                "多个 C 文件请使用「工程模式」或「合并模式」。"
+            )
+            return
+
+        spec_path_for_pipeline = spec_parts[0] if spec_parts else c_files[0]
 
         self._refresh_ext_list()
         self._compile_btn.config(state=tk.DISABLED)
@@ -433,7 +469,7 @@ class CompilerGUI:
         self._clear_log()
 
         thread = threading.Thread(target=self._compile_thread,
-                                  args=(spec, reg_files, out_dir, h_files, c_files,
+                                  args=(spec_path_for_pipeline, reg_files, out_dir, h_files, c_files,
                                         project_mode, merge_only), daemon=True)
         thread.start()
 
