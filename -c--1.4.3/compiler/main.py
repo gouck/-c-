@@ -19,6 +19,35 @@ import glob
 from typing import List, Optional, Tuple
 
 
+def _resolve_header_files(header_args: List[str]) -> List[str]:
+    """Resolve --header arguments to a flat list of .h file paths."""
+    files: List[str] = []
+    for arg in header_args:
+        if os.path.isdir(arg):
+            found = sorted(glob.glob(os.path.join(arg, "*.h")))
+            if not found:
+                print(f"Warning: no .h files found in {arg}")
+            files.extend(found)
+        elif arg.endswith('.h') and os.path.isfile(arg):
+            files.append(arg)
+        else:
+            print(f"Warning: --header {arg} is not a valid .h file, skipping")
+    return files
+
+
+def _merge_h_files(*sources: List[str]) -> List[str]:
+    """Merge .h file lists, deduplicate (path-normalized), maintain stable order."""
+    seen: set[str] = set()
+    result: List[str] = []
+    for src in sources:
+        for h in src:
+            norm = os.path.normpath(os.path.abspath(h))
+            if norm not in seen:
+                seen.add(norm)
+                result.append(h)
+    return result
+
+
 def _resolve_reg_files(reg_args: List[str]) -> List[str]:
     """Resolve reg_file arguments to a flat list of reg file paths.
 
@@ -124,6 +153,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=False,
         help="Enable verbose output",
     )
+    parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Additional pseudo-C header file or directory. Can be used multiple times.",
+    )
 
     args = parser.parse_args(argv)
 
@@ -135,31 +171,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     # 判断模式
     project_mode = args.project or _is_project_mode(args.spec_file)
 
-    print("8m Compiler v0.2.0")
+    # Resolve explicit --header arguments
+    explicit_headers = _resolve_header_files(args.header)
+
+    print("8m Compiler v0.3.0")
     if project_mode:
-        h_files, c_files = _resolve_spec_files(args.spec_file)
+        project_h, c_files = _resolve_spec_files(args.spec_file)
         if not c_files:
             print("Error: no .c files found in project directory.")
             return 1
+        # Merge: project priority headers first, then explicit, then rest
+        priority = [h for h in project_h if os.path.basename(h) in ("globals.h", "types.h")]
+        rest = [h for h in project_h if h not in priority]
+        h_files = _merge_h_files(priority, explicit_headers, rest)
         print(f"  Mode         : project ({len(h_files)} .h + {len(c_files)} .c)")
         if args.verbose:
             for hf in h_files:
-                print(f"    H: {hf}")
+                src = "(project)" if hf in project_h else "(explicit)"
+                if hf in explicit_headers and hf in project_h:
+                    src = "(both)"
+                print(f"    H: {hf}  {src}")
             for cf in c_files:
                 print(f"    C: {cf}")
     else:
         # 单文件模式：自动查找同名 .h 文件
         spec_base = os.path.splitext(args.spec_file)[0]
         auto_h = spec_base + ".h"
-        if os.path.isfile(auto_h):
-            h_files = [auto_h]
-            if args.verbose:
-                print(f"    Auto-detected .h: {auto_h}")
-        else:
-            h_files = []
+        auto_headers = [auto_h] if os.path.isfile(auto_h) else []
+        if auto_headers and args.verbose:
+            print(f"    Auto-detected .h: {auto_h}")
+        # Merge: explicit --header first, then auto
+        h_files = _merge_h_files(explicit_headers, auto_headers)
         c_files = [args.spec_file]
         print(f"  Mode         : single file")
         print(f"  Spec file    : {args.spec_file}")
+        if args.verbose and explicit_headers:
+            print(f"    Explicit headers: {len(explicit_headers)}")
 
     print(f"  Register file(s): {len(reg_files)} file(s)")
     if len(reg_files) <= 5:

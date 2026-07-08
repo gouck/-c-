@@ -60,18 +60,32 @@ def _get_default_path(filename: str) -> str:
     return os.path.normpath(legacy)
 
 
+def _resolve_spec_files_gui(spec_dir: str) -> tuple:
+    """Scan a project directory for .h and .c files (GUI helper)."""
+    import glob as _glob
+    hs = sorted(_glob.glob(os.path.join(spec_dir, "*.h")))
+    cs = sorted(_glob.glob(os.path.join(spec_dir, "*.c")))
+    priority = ["globals.h", "types.h"]
+    h_files = []
+    for p in priority:
+        path = os.path.join(spec_dir, p)
+        if path in hs:
+            h_files.append(path)
+            hs.remove(path)
+    h_files.extend(hs)
+    return h_files, cs
+
+
 class CompilerGUI:
     """八米编译器主界面。"""
 
     def __init__(self) -> None:
         self.root = tk.Tk()
-        self.root.title("八米编译器 v2.0")
-        self.root.geometry("860x750")
-        self.root.minsize(700, 550)
+        self.root.title("八米编译器 v1.0")
+        self.root.geometry("860x700")
+        self.root.minsize(700, 500)
         self._log_buffer: StringIO = StringIO()
-        # 编译模式: "project" | "merged" | "single"，默认工程模式
-        self._compile_mode = tk.StringVar(value="project")
-        _ensure_source_files()
+        _ensure_source_files()  # exe 首次运行时释放源文件
         self._build_ui()
         self._refresh_ext_list()
 
@@ -81,69 +95,60 @@ class CompilerGUI:
 
     def _build_ui(self) -> None:
         """构建完整界面布局。"""
-        # 主容器
         main = ttk.Frame(self.root, padding="10")
         main.pack(fill=tk.BOTH, expand=True)
 
         # ── 标题 ──
-        title = ttk.Label(main, text="八米编译器 v2.0", font=("Microsoft YaHei", 16, "bold"))
+        title = ttk.Label(main, text="编译器 v1.0", font=("Microsoft YaHei", 16, "bold"))
         title.pack(pady=(0, 10))
 
-        # ── 模式切换（三选一，默认工程模式）──
-        mode_frame = ttk.LabelFrame(main, text=" 编译模式 ", padding="8")
+        # ── 模式选择 ──
+        mode_frame = ttk.LabelFrame(main, text=" 输出模式 ", padding="8")
         mode_frame.pack(fill=tk.X, pady=(0, 8))
-        ttk.Radiobutton(mode_frame, text="工程模式 — 多文件输出（推荐）",
-                        variable=self._compile_mode, value="project",
-                        command=self._on_mode_changed).pack(anchor=tk.W, pady=2)
-        ttk.Radiobutton(mode_frame, text="工程模式 — 合并为单文件 output.c",
-                        variable=self._compile_mode, value="merged",
-                        command=self._on_mode_changed).pack(anchor=tk.W, pady=2)
-        ttk.Radiobutton(mode_frame, text="单文件模式 — 传统 .c 文件输入",
-                        variable=self._compile_mode, value="single",
-                        command=self._on_mode_changed).pack(anchor=tk.W, pady=2)
+        self._mode_var = tk.StringVar(value="single")
+        ttk.Radiobutton(mode_frame, text="单文件", variable=self._mode_var,
+                        value="single").pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Radiobutton(mode_frame, text="工程 (include/src)", variable=self._mode_var,
+                        value="project").pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Radiobutton(mode_frame, text="合并 (merge-only)", variable=self._mode_var,
+                        value="merge").pack(side=tk.LEFT)
 
         # ── 输入文件区 ──
         file_frame = ttk.LabelFrame(main, text=" 输入文件 ", padding="8")
         file_frame.pack(fill=tk.X, pady=(0, 8))
 
-        # spec 文件行
-        self._spec_frame = ttk.Frame(file_frame)
-        self._spec_frame.pack(fill=tk.X, pady=2)
-        self._spec_label = ttk.Label(self._spec_frame, text="工程目录:", width=10)
-        self._spec_label.pack(side=tk.LEFT)
+        # Spec 文件（单文件模式）或工程目录（project模式）
         self._spec_var = tk.StringVar(value=_get_default_path("8mSpec_0821.c"))
-        self._spec_entry = ttk.Entry(self._spec_frame, textvariable=self._spec_var)
+        sp_row = ttk.Frame(file_frame)
+        sp_row.pack(fill=tk.X, pady=2)
+        ttk.Label(sp_row, text="Spec 文件:", width=10).pack(side=tk.LEFT)
+        self._spec_entry = ttk.Entry(sp_row, textvariable=self._spec_var)
         self._spec_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self._spec_btn = ttk.Button(self._spec_frame, text="浏览...", command=self._browse_spec_dir)
-        self._spec_btn.pack(side=tk.RIGHT)
+        ttk.Button(sp_row, text="文件...", command=self._browse_spec).pack(side=tk.RIGHT, padx=(0, 2))
+        ttk.Button(sp_row, text="目录...", command=self._browse_spec_dir).pack(side=tk.RIGHT)
 
-        # reg 文件区 — 多文件选择
+        # Reg 文件（支持多个，分号分隔）
+        self._reg_var = tk.StringVar(value=_get_default_path("tinyReg.txt"))
         reg_row = ttk.Frame(file_frame)
         reg_row.pack(fill=tk.X, pady=2)
         ttk.Label(reg_row, text="Reg 文件:", width=10).pack(side=tk.LEFT)
+        self._reg_entry = ttk.Entry(reg_row, textvariable=self._reg_var)
+        self._reg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Button(reg_row, text="文件...", command=self._browse_reg).pack(side=tk.RIGHT, padx=(0, 2))
+        ttk.Button(reg_row, text="目录...", command=self._browse_reg_dir).pack(side=tk.RIGHT)
 
-        # 用一个 Frame 装 listbox + 按钮
-        reg_list_frame = ttk.Frame(reg_row)
-        reg_list_frame.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self._reg_list = tk.Listbox(reg_list_frame, height=3, font=("Consolas", 9))
-        self._reg_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        reg_scroll = ttk.Scrollbar(reg_list_frame, orient=tk.VERTICAL,
-                                   command=self._reg_list.yview)
-        reg_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self._reg_list.config(yscrollcommand=reg_scroll.set)
-
-        # 按钮列
-        reg_btn_frame = ttk.Frame(reg_row)
-        reg_btn_frame.pack(side=tk.RIGHT)
-        ttk.Button(reg_btn_frame, text="添加...", command=self._browse_reg_add).pack(
-            side=tk.TOP, fill=tk.X, pady=(0,2))
-        ttk.Button(reg_btn_frame, text="移除", command=self._browse_reg_remove).pack(
-            side=tk.TOP, fill=tk.X)
-
-        # 预填默认 reg 文件
-        default_reg = _get_default_path("tinyReg.txt")
-        if default_reg and os.path.isfile(default_reg):
-            self._reg_list.insert(tk.END, os.path.normpath(default_reg))
+        # Header 文件
+        self._header_var = tk.StringVar(value="")
+        hdr_row = ttk.Frame(file_frame)
+        hdr_row.pack(fill=tk.X, pady=2)
+        self._auto_hdr_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(hdr_row, text="自动同名.h", variable=self._auto_hdr_var,
+                        command=self._on_auto_header).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Label(hdr_row, text="Header:", width=8).pack(side=tk.LEFT)
+        self._header_entry = ttk.Entry(hdr_row, textvariable=self._header_var)
+        self._header_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Button(hdr_row, text="文件...", command=self._browse_header).pack(side=tk.RIGHT, padx=(0, 2))
+        ttk.Button(hdr_row, text="目录...", command=self._browse_header_dir).pack(side=tk.RIGHT)
 
         # ── 扩展文件区 ──
         ext_frame = ttk.LabelFrame(main, text=" 扩展文件 (.ext) ", padding="8")
@@ -202,18 +207,6 @@ class CompilerGUI:
     # 文件浏览回调
     # ==================================================================
 
-    def _on_mode_changed(self) -> None:
-        """编译模式切换时更新界面。"""
-        mode = self._compile_mode.get()
-        if mode == "single":
-            self._spec_label.config(text="Spec 文件:")
-            self._spec_var.set(_get_default_path("8mSpec_0821.c"))
-            self._spec_btn.config(command=self._browse_spec)
-        else:
-            self._spec_label.config(text="工程目录:")
-            self._spec_var.set(_get_default_path("text") or "")
-            self._spec_btn.config(command=self._browse_spec_dir)
-
     def _browse_spec(self) -> None:
         path = filedialog.askopenfilename(
             title="选择 Spec 文件",
@@ -221,32 +214,50 @@ class CompilerGUI:
         )
         if path:
             self._spec_var.set(os.path.normpath(path))
+            self._on_auto_header()
 
     def _browse_spec_dir(self) -> None:
-        """工程模式：选择伪代码工程目录。"""
-        path = filedialog.askdirectory(title="选择伪代码工程目录")
+        path = filedialog.askdirectory(title="选择工程目录（含 .h/.c）")
         if path:
             self._spec_var.set(os.path.normpath(path))
+            self._mode_var.set("project")
 
-    def _browse_reg_add(self) -> None:
-        """添加 reg 文件（支持多选）。"""
-        paths = filedialog.askopenfilenames(
-            title="选择 Reg 文件（可多选）",
+    def _browse_reg(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 Reg 文件",
             filetypes=[("TXT 文件", "*.txt"), ("所有文件", "*.*")]
         )
-        for p in paths:
-            np = os.path.normpath(p)
-            # 避免重复添加
-            existing = list(self._reg_list.get(0, tk.END))
-            if np not in existing:
-                self._reg_list.insert(tk.END, np)
+        if path:
+            self._reg_var.set(os.path.normpath(path))
 
-    def _browse_reg_remove(self) -> None:
-        """移除选中的 reg 文件。"""
-        selected = self._reg_list.curselection()
-        # 从后往前删，避免索引错位
-        for i in reversed(selected):
-            self._reg_list.delete(i)
+    def _browse_reg_dir(self) -> None:
+        path = filedialog.askdirectory(title="选择 Reg 目录（含 .txt）")
+        if path:
+            current = self._reg_var.get().strip()
+            if current:
+                self._reg_var.set(current + ";" + os.path.normpath(path))
+            else:
+                self._reg_var.set(os.path.normpath(path))
+
+    def _browse_header(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 Header 文件",
+            filetypes=[("Header 文件", "*.h"), ("所有文件", "*.*")]
+        )
+        if path:
+            self._auto_hdr_var.set(False)
+            self._header_var.set(os.path.normpath(path))
+
+    def _browse_header_dir(self) -> None:
+        path = filedialog.askdirectory(title="选择 Header 目录")
+        if path:
+            self._auto_hdr_var.set(False)
+            self._header_var.set(os.path.normpath(path))
+
+    def _on_auto_header(self) -> None:
+        """当勾选自动同名.h时，清空手动header输入。"""
+        if self._auto_hdr_var.get():
+            self._header_var.set("")
 
     def _browse_output(self) -> None:
         path = filedialog.askdirectory(title="选择输出目录")
@@ -367,57 +378,82 @@ class CompilerGUI:
 
     def _compile(self) -> None:
         """启动编译线程。"""
-        spec = self._spec_var.get().strip()
-        reg_list = list(self._reg_list.get(0, tk.END))
-        reg_list = [r.strip() for r in reg_list if r.strip()]
-        out_dir = self._out_var.get().strip()
+        import glob as _glob
 
-        if not spec or not reg_list:
-            messagebox.showwarning("输入不完整", "请先选择 Spec 文件和至少一个 Reg 文件。")
+        spec = self._spec_var.get().strip()
+        reg_raw = self._reg_var.get().strip()
+        out_dir = self._out_var.get().strip()
+        mode = self._mode_var.get()
+
+        if not spec or not reg_raw:
+            messagebox.showwarning("输入不完整", "请先选择 Spec 文件和 Reg 文件。")
             return
 
-        # 刷新扩展列表
-        self._refresh_ext_list()
+        # 解析 reg 文件列表（分号或换行分隔，支持目录展开）
+        reg_parts = [r.strip() for r in reg_raw.replace("\n", ";").split(";") if r.strip()]
+        reg_files = []
+        for rp in reg_parts:
+            if os.path.isdir(rp):
+                reg_files.extend(sorted(_glob.glob(os.path.join(rp, "*.txt"))))
+            else:
+                reg_files.append(rp)
 
+        project_mode = (mode == "project")
+        merge_only = (mode == "merge")
+
+        # 解析 header 文件
+        h_files = []
+        if not self._auto_hdr_var.get():
+            hdr_raw = self._header_var.get().strip()
+            if hdr_raw:
+                for h in hdr_raw.replace("\n", ";").split(";"):
+                    h = h.strip()
+                    if os.path.isdir(h):
+                        h_files.extend(sorted(_glob.glob(os.path.join(h, "*.h"))))
+                    elif h:
+                        h_files.append(h)
+        else:
+            spec_base = os.path.splitext(spec)[0]
+            auto_h = spec_base + ".h"
+            if os.path.isfile(auto_h):
+                h_files.append(auto_h)
+
+        # 解析 spec 文件列表
+        if project_mode:
+            hd, cf = _resolve_spec_files_gui(spec)
+            h_files = list(dict.fromkeys(h_files + hd))  # dedup
+            c_files = cf
+        else:
+            c_files = [spec]
+
+        self._refresh_ext_list()
         self._compile_btn.config(state=tk.DISABLED)
         self._status_var.set("● 编译中...")
         self._status_label.config(foreground="orange")
         self._clear_log()
 
         thread = threading.Thread(target=self._compile_thread,
-                                  args=(spec, reg_list, out_dir), daemon=True)
+                                  args=(spec, reg_files, out_dir, h_files, c_files,
+                                        project_mode, merge_only), daemon=True)
         thread.start()
 
-    def _compile_thread(self, spec: str, reg_list: list, out_dir: str) -> None:
+    def _compile_thread(self, spec: str, reg_files: list, out_dir: str,
+                        h_files: list, c_files: list,
+                        project_mode: bool, merge_only: bool) -> None:
         """后台编译线程。"""
         try:
             from compiler.pipeline import CompilerPipeline
-            from compiler.main import _resolve_spec_files
-
-            mode = self._compile_mode.get()
-
-            if mode in ("project", "merged"):
-                h_files, c_files = _resolve_spec_files(spec)
-                pipeline = CompilerPipeline(
-                    spec_path=spec,
-                    reg_paths=reg_list,
-                    output_dir=out_dir,
-                    target="c",
-                    verbose=True,
-                    h_files=h_files,
-                    c_files=c_files,
-                    project_mode=True,
-                    merge_only=(mode == "merged"),
-                )
-            else:
-                pipeline = CompilerPipeline(
-                    spec_path=spec,
-                    reg_paths=reg_list,
-                    output_dir=out_dir,
-                    target="c",
-                    verbose=True,
-                )
-
+            pipeline = CompilerPipeline(
+                spec_path=spec,
+                reg_paths=reg_files,
+                output_dir=out_dir,
+                target="c",
+                verbose=True,
+                h_files=h_files,
+                c_files=c_files,
+                project_mode=project_mode,
+                merge_only=merge_only,
+            )
             old_stdout = sys.stdout
             sys.stdout = self._log_buffer = StringIO()
             pipeline.run()
@@ -432,49 +468,40 @@ class CompilerGUI:
     def _compile_done(self, log_text: str) -> None:
         """编译完成回调（主线程）。"""
         self._log(log_text)
-        base_dir = self._out_var.get().strip()
-        # 找到最新编号目录
-        actual_dir = base_dir
-        if os.path.isdir(base_dir):
-            subdirs = [d for d in os.listdir(base_dir)
-                       if os.path.isdir(os.path.join(base_dir, d)) and d.isdigit()]
-            if subdirs:
-                latest = sorted(subdirs, key=int)[-1]
-                actual_dir = os.path.join(base_dir, latest)
-        out_dir = actual_dir
-        files_info = [f"输出目录: {out_dir}"]
-
-        # 列出输出文件
-        for name in ["output.c", "reg_drv.h", "reg_drv.c",
-                     "reg_drv_common.h"]:
-            fpath = os.path.join(out_dir, name)
-            if os.path.isfile(fpath):
-                size = os.path.getsize(fpath)
-                files_info.append(f"  {fpath}  ({size} bytes)")
-
-        # 工程模式：列出 c_project 文件
-        proj_dir = os.path.join(out_dir, "c_project")
-        if os.path.isdir(proj_dir):
-            inc_dir = os.path.join(proj_dir, "include")
-            src_dir = os.path.join(proj_dir, "src")
-            if os.path.isdir(inc_dir):
-                files_info.append(f"\n─ 头文件 ({inc_dir}) ─")
-                for f in sorted(os.listdir(inc_dir)):
-                    fpath = os.path.join(inc_dir, f)
-                    if os.path.isfile(fpath):
-                        files_info.append(f"  {fpath}  ({os.path.getsize(fpath)} bytes)")
-            if os.path.isdir(src_dir):
-                files_info.append(f"\n─ 源文件 ({src_dir}) ─")
-                for f in sorted(os.listdir(src_dir)):
-                    fpath = os.path.join(src_dir, f)
-                    if os.path.isfile(fpath):
-                        files_info.append(f"  {fpath}  ({os.path.getsize(fpath)} bytes)")
-
+        # 列出生成文件 — 在 output 目录下查找最新的 build_* 子文件夹
+        out_dir = self._out_var.get().strip()
+        files_info = []
+        build_dir = self._find_latest_build(out_dir)
+        if build_dir:
+            for name in sorted(os.listdir(build_dir)):
+                fpath = os.path.join(build_dir, name)
+                if os.path.isfile(fpath):
+                    size = os.path.getsize(fpath)
+                    files_info.append(f"  {fpath}  ({size} bytes)")
         if files_info:
-            self._log("✓ 编译完成! 生成文件:\n" + "\n".join(files_info))
+            self._log("✓ 编译完成! 输出文件夹: " + build_dir)
+            self._log("生成文件:\n" + "\n".join(files_info))
+        else:
+            self._log("✓ 编译完成! 输出文件夹: " + str(build_dir or out_dir))
         self._status_var.set("✓ 编译完成")
         self._status_label.config(foreground="green")
         self._compile_btn.config(state=tk.NORMAL)
+
+    @staticmethod
+    def _find_latest_build(out_dir: str) -> str:
+        """在输出目录下查找最新的 build_* 子文件夹。"""
+        if not os.path.isdir(out_dir):
+            return out_dir
+        builds = []
+        for name in os.listdir(out_dir):
+            full = os.path.join(out_dir, name)
+            if os.path.isdir(full) and name.startswith("build_"):
+                builds.append(full)
+        if builds:
+            # 按修改时间排序，返回最新的
+            builds.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            return builds[0]
+        return out_dir
 
     def _compile_error(self, err_msg: str) -> None:
         """编译错误回调（主线程）。"""

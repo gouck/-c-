@@ -278,6 +278,9 @@ class VarDeclStmt:
     name: str
     var_type: Optional[Type] = None
     init: Optional[Expr] = None
+    # Bit-slice range for declarations like x[31:0] = expr
+    hi_bit: Optional[int] = None
+    lo_bit: Optional[int] = None
 
 
 @dataclass

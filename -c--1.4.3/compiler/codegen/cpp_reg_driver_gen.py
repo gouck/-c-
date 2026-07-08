@@ -483,7 +483,7 @@ class CRegDriverGenerator:
         """
         buf: List[str] = []
 
-        inc = f'"{header_name}_reg_drv.h"' if header_name else '"reg_drv.h"'
+        inc = f'"{header_name}.h"' if header_name else '"reg_drv.h"'
         buf.append(f"#include {inc}")
         buf.append("")
 

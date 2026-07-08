@@ -238,10 +238,17 @@ class RegMapParser:
         for fd in reg_dict.get("fields", []):
             fields.append(self._build_field(fd))
 
+        # -- 推导 words：如果 lexer 给的 words=1 但字段跨多个 offset，自动修正 --
+        words = int(reg_dict["words"])
+        if fields:
+            max_offset = max(f.offset for f in fields)
+            if max_offset + 1 > words:
+                words = max_offset + 1
+
         return RegisterDecl(
             name=reg_dict["name"],
             full_name=reg_dict["full_name"],
-            words=int(reg_dict["words"]),
+            words=words,
             decode_pattern=reg_dict["decode_pattern"],
             description=reg_dict["description"],
             fields=fields,

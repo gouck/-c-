@@ -2,7 +2,7 @@
  * @Author: TSN-Compiler 91383@tsn.local
  * @Date: 2026-07-07 09:49:16
  * @LastEditors: TSN-Compiler 91383@tsn.local
- * @LastEditTime: 2026-07-07 16:08:44
+ * @LastEditTime: 2026-07-08 09:20:44
  * @FilePath: \-c--1.4.3\source\8mSpec_0821.c
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
@@ -45,24 +45,21 @@ process forward() {
 }
 
 process bitConcatSyntaxCheck() {
-    TcamAclQosMacKey[183:0] = {
-        .tableId1 = CtlAclQosLookup.tableId2[2:0],
-        .rsv1 = 1'h0,
-        .stpState = PI.stpState[1:0],
-        .vlanId = PI.vlanId[11:0],
-        .aclLabel = tmpAclLabel[5:0],
-        .ctag = PI.ctag[15:0],
-        .macSaHi = PI.macSa[47:32],
-        .macSa = PI.macSa[31:0],
-        .reserve0 = 8'h0,
-        .tableId0 = CtlAclQosLookup.tableId2[2:0],
-        .rsv0 = 2'b0,
-        .keyPortBmp = tmpkeyPortBmp[7:0],
-        .cos = PI.cos[2:0],
-        .l2SubType = PI.l2SubType[7:0],
-        .l2HdrProtocol = PI.l2HdrProtocol[15:0],
-        .macDaHi = PI.macDa[47:32],
-        .macDa = PI.macDa[31:0]
+    TcamAclQosMacKey[175:0] = {
+        CtlAclQosLookup.tableId2[2:0],
+        1'h0,
+        PI.stpState[1:0],
+        PI.vlanId[11:0],
+        tmpAclLabel[5:0],
+        PI.ctag[15:0],
+        PI.macSa[47:0],
+        CtlAclQosLookup.tableId2[2:0],
+        2'b0,
+        tmpkeyPortBmp[7:0],
+        PI.cos[2:0],
+        PI.l2SubType[7:0],
+        PI.l2HdrProtocol[15:0],
+        PI.macDa[47:0]
     };
 }
 

@@ -629,7 +629,10 @@ class PseudoCParser:
         self._expect(TokenType.ASSIGN)
         init = self.parse_expression()
         self._expect(TokenType.SEMICOLON)
-        return VarDeclStmt(name=name_tok.value, init=init)
+        hi_val = self._expr_to_int(_hi)
+        lo_val = self._expr_to_int(_lo)
+        return VarDeclStmt(name=name_tok.value, init=init,
+                           hi_bit=hi_val, lo_bit=lo_val)
 
     # ==================================================================
     # Table read / write
