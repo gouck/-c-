@@ -284,7 +284,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  Target      : {args.target}")
     print(f"  Verbose     : {args.verbose}")
 
-    from compiler.pipeline import CompilerPipeline
+    from compiler.pipeline import CompilerPipeline, CompilationError
     pipeline = CompilerPipeline(
         spec_path=spec_path_for_pipeline,
         reg_paths=reg_files,
@@ -296,9 +296,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         project_mode=project_mode,
         merge_only=args.merge_only,
     )
-    pipeline.run()
-
-    return 0
+    try:
+        pipeline.run()
+        return 0
+    except CompilationError:
+        return 1
 
 
 if __name__ == "__main__":

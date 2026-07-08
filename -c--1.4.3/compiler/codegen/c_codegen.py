@@ -37,7 +37,6 @@ _FIELD_ALIASES: "dict[str, str]" = {
     "PriorAssignCtl.ip0Mask": "PriorAssignCtl.ip0MaskBit127To96",
     "PriorAssignCtl.ip1Addr": "PriorAssignCtl.ip1AddrBit127To96",
     "PriorAssignCtl.ip1Mask": "PriorAssignCtl.ip1MaskBit127To96",
-    "PriorAssignCtl.dscpWeight": "PriorAssignCtl.DscpWeight",
 }
 
 # Composite field map: parent.field → list of (sub_field_name, width)
@@ -1978,9 +1977,15 @@ class CCodeGenerator:
                 return self._gen_composite_expr(full_key)
             if full_key in _FIELD_ALIASES:
                 field = _FIELD_ALIASES[full_key].split(".")[-1]
-        if field in _C_KEYWORDS:
-            field = "__" + field
+        field = self._sanitize_field_name(field)
         return f"{base}.{field}"
+
+    @staticmethod
+    def _sanitize_field_name(name: str) -> str:
+        """Sanitize a register field name to valid C identifier.
+        Delegates to the shared _sanitise_c_name from cpp_reg_driver_gen.
+        """
+        return _sanitise_c_name(name)
 
     def _gen_composite_expr(self, comp_key: str) -> str:
         """Generate a C expression combining multiple sub-fields into one value.

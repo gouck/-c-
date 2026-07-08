@@ -32,7 +32,8 @@ def _sanitise_c_name(name: str) -> str:
     Rules:
       1. Replace non-alphanumeric/non-underscore chars with '_'
       2. If first char is a digit, prefix with '_'
-      3. If result is a C keyword, prefix with '__'
+      3. If first char is uppercase, lowercase it
+      4. If result is a C keyword, prefix with '__'
     """
     import re
     # Replace non-alphanumeric, non-underscore with '_'
@@ -40,6 +41,9 @@ def _sanitise_c_name(name: str) -> str:
     # Prefix with '_' if starts with digit
     if s and s[0].isdigit():
         s = '_' + s
+    # Lowercase first letter if uppercase
+    elif s and s[0].isupper():
+        s = s[0].lower() + s[1:]
     # Prefix C keywords with '__'
     if s in _C_KEYWORDS:
         s = '__' + s

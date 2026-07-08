@@ -14,6 +14,7 @@ Coordinates the six compilation phases:
 from __future__ import annotations
 
 import os
+import sys
 import glob as _glob
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -22,7 +23,12 @@ from compiler.lexer.tab_lexer import TabLexer
 from compiler.lexer.pseudoc_lexer import PseudoCLexer, TokenType
 from compiler.parser.regmap_parser import RegMapParser
 from compiler.parser.pseudoc_parser import PseudoCParser
-from compiler.parser.ast_nodes import TranslationUnit, PseudoCModel, RegMapDef, SourceUnit, ProjectAST
+from compiler.parser.ast_nodes import TranslationUnit, PseudoCModel, RegMapDef, SourceUnit, ProjectAST, FieldAccessExpr
+
+
+class CompilationError(Exception):
+    """Raised when compilation cannot proceed (validation errors, etc.)."""
+    pass
 from compiler.semantic.symbol_table import SymbolTable, SymbolTableBuilder
 from compiler.semantic.type_checker import analyze
 from compiler.codegen.cpp_reg_driver_gen import CRegDriverGenerator
@@ -115,10 +121,14 @@ class CompilerPipeline:
             ("Phase 6: Code generation", self._phase6_codegen),
         ]
 
-        for name, phase_fn in phases:
-            if self.verbose:
-                print(f"  [{name}] ...")
-            phase_fn()
+        try:
+            for name, phase_fn in phases:
+                if self.verbose:
+                    print(f"  [{name}] ...")
+                phase_fn()
+        except CompilationError as e:
+            print(f"\nCompilation aborted: {e}")
+            raise  # re-raise so CLI/GUI can handle it
 
         if hasattr(self, '_output_subdir'):
             print(f"\nOutput directory: {self._output_subdir}")
@@ -252,7 +262,7 @@ class CompilerPipeline:
                 print("ERROR: Duplicate table/register names across reg files:")
                 for name, files in conflicts.items():
                     print(f"  · {name}  defined in: {', '.join(files)}")
-                raise SystemExit(1)
+                raise CompilationError("Duplicate table/register names")
 
         # ── Field name validation: first character must be lowercase ──
         field_errors: List[str] = []
@@ -263,20 +273,20 @@ class CompilerPipeline:
                     if field.name and field.name[0].isupper():
                         field_errors.append(
                             f"  · 字段名 '{field.name}'（表 {t.name}，文件 {fname}）"
-                            f" 首字母必须小写，建议改为 '{field.name[0].lower()}{field.name[1:]}'"
+                            f" 首字母必须小写，应改为 '{field.name[0].lower()}{field.name[1:]}'"
                         )
             for r in rm.registers:
                 for field in r.fields:
                     if field.name and field.name[0].isupper():
                         field_errors.append(
                             f"  · 字段名 '{field.name}'（寄存器 {r.name}，文件 {fname}）"
-                            f" 首字母必须小写，建议改为 '{field.name[0].lower()}{field.name[1:]}'"
+                            f" 首字母必须小写，应改为 '{field.name[0].lower()}{field.name[1:]}'"
                         )
         if field_errors:
-            print("ERROR: 寄存器字段命名规范错误（首字母必须小写）：")
-            for err in field_errors:
-                print(err)
-            raise SystemExit(1)
+            detail = "\n".join(field_errors)
+            msg = f"ERROR: 寄存器字段命名规范错误（首字母必须小写）：\n{detail}"
+            print(msg, flush=True)
+            raise CompilationError(msg)
 
         if self.verbose and len(self._individual_reg_data) > 1:
             print(f"    Register map (merged): {len(self.reg_map.mem_tables)} tables, "
@@ -327,6 +337,147 @@ class CompilerPipeline:
             reg_map=self.reg_map,
             header_files=list(self.h_files),
         )
+
+        # ── Pseudo-C field access name check ──
+        self._check_field_access_names()
+
+    # ==================================================================
+    # Pseudo-C field access name validation
+    # ==================================================================
+
+    def _check_field_access_names(self) -> None:
+        """Check that FieldAccessExpr.field starts with lowercase in pseudo-C.
+
+        Whitelist (allowed uppercase):
+          - reg_map table names (DsPort, DsVlan, ...)
+          - reg_map register names (L2AgingCtl, PriorAssignCtl, ...)
+          - struct type names (CtlAclQosLookup, PI, ...)
+        """
+        # Build whitelist
+        whitelist: set[str] = set()
+        if self.reg_map:
+            for t in self.reg_map.mem_tables:
+                whitelist.add(t.name)
+            for r in self.reg_map.registers:
+                whitelist.add(r.name)
+        if self.spec_ast:
+            for s in self.spec_ast.structs:
+                whitelist.add(s.name)
+
+        errors: List[str] = []
+
+        def walk_stmt(stmt) -> None:
+            """Recursively walk statements and check FieldAccessExpr."""
+            if stmt is None:
+                return
+            from compiler.parser.ast_nodes import (
+                CompoundStmt, IfStmt, WhileStmt, ForStmt, SwitchStmt, CaseStmt,
+                AssignStmt, CompoundAssignStmt, ExprStmt, VarDeclStmt,
+                ReturnStmt, TableReadStmt, TableWriteStmt, IncDecStmt,
+                DelayStmt, ReplaceStmt, InsertStmt, RemoveStmt, SendStmt,
+                EnqueueStmt, BinaryOpExpr, UnaryOpExpr, BitSliceExpr,
+                BitIndexExpr, ConcatExpr, FunctionCallExpr,
+            )
+
+            def walk_expr(expr) -> None:
+                if expr is None:
+                    return
+                if isinstance(expr, FieldAccessExpr):
+                    _check_field(expr)
+                elif isinstance(expr, BinaryOpExpr):
+                    walk_expr(expr.left)
+                    walk_expr(expr.right)
+                elif isinstance(expr, UnaryOpExpr):
+                    walk_expr(expr.operand)
+                elif isinstance(expr, BitSliceExpr):
+                    walk_expr(expr.base)
+                elif isinstance(expr, BitIndexExpr):
+                    walk_expr(expr.base)
+                    walk_expr(expr.index)
+                elif isinstance(expr, ConcatExpr):
+                    for p in expr.parts:
+                        walk_expr(p)
+                elif isinstance(expr, FunctionCallExpr):
+                    for a in expr.args:
+                        walk_expr(a)
+
+            def _check_field(fe: FieldAccessExpr) -> None:
+                if not fe.field or not fe.field[0].isupper():
+                    return
+                # Check if base is a whitelisted name
+                base_name = ""
+                if hasattr(fe, 'base') and hasattr(fe.base, 'name'):
+                    base_name = fe.base.name
+                elif hasattr(fe, 'obj') and hasattr(fe.obj, 'name'):
+                    base_name = fe.obj.name
+                if base_name in whitelist:
+                    return  # whitelisted uppercase allowed
+                # Also skip if base is unknown (not a known table/register/struct)
+                lowered = fe.field[0].lower() + fe.field[1:]
+                ctx = f"{base_name}.{fe.field}" if base_name else fe.field
+                errors.append(
+                    f"  · 字段名 '{fe.field}' 首字母必须小写，应改为 '{lowered}'"
+                    f"（位置：{ctx}）"
+                )
+
+            if isinstance(stmt, CompoundStmt):
+                for s in stmt.stmts:
+                    walk_stmt(s)
+            elif isinstance(stmt, (IfStmt, WhileStmt)):
+                walk_expr(stmt.cond)
+                if isinstance(stmt, IfStmt):
+                    walk_stmt(stmt.then_stmt)
+                    if stmt.else_stmt:
+                        walk_stmt(stmt.else_stmt)
+                else:
+                    walk_stmt(stmt.body)
+            elif isinstance(stmt, ForStmt):
+                if stmt.init: walk_stmt(stmt.init)
+                if stmt.cond: walk_expr(stmt.cond)
+                if stmt.incr: walk_stmt(stmt.incr)
+                walk_stmt(stmt.body)
+            elif isinstance(stmt, SwitchStmt):
+                walk_expr(stmt.expr)
+                for c in stmt.cases:
+                    walk_stmt(c)
+            elif isinstance(stmt, CaseStmt):
+                walk_expr(stmt.value)
+                walk_stmt(stmt.stmt)
+            elif isinstance(stmt, (AssignStmt, CompoundAssignStmt)):
+                walk_expr(stmt.lhs)
+                walk_expr(stmt.rhs)
+            elif isinstance(stmt, ExprStmt):
+                walk_expr(stmt.expr)
+            elif isinstance(stmt, VarDeclStmt):
+                if stmt.init:
+                    walk_expr(stmt.init)
+            elif isinstance(stmt, ReturnStmt):
+                if stmt.expr:
+                    walk_expr(stmt.expr)
+            elif isinstance(stmt, TableReadStmt):
+                walk_expr(stmt.index)
+            elif isinstance(stmt, TableWriteStmt):
+                walk_expr(stmt.value)
+                walk_expr(stmt.index)
+            elif isinstance(stmt, IncDecStmt):
+                walk_expr(stmt.operand)
+            elif isinstance(stmt, (DelayStmt, ReplaceStmt, InsertStmt, RemoveStmt, SendStmt, EnqueueStmt)):
+                pass  # primitives are comment-only, skip
+
+        # Walk all functions and processes
+        if self.spec_ast:
+            for func in self.spec_ast.functions:
+                if func.body:
+                    walk_stmt(func.body)
+            for proc in self.spec_ast.processes:
+                if proc.body:
+                    walk_stmt(proc.body)
+
+        if errors:
+            detail = "\n".join(errors)
+            msg = f"ERROR: 伪C代码中字段访问命名规范错误（首字母必须小写）：\n{detail}"
+            print(msg, flush=True)
+            raise CompilationError(msg)
 
     # ==================================================================
     # Per-file parsing (project mode)
