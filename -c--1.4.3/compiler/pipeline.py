@@ -1028,7 +1028,7 @@ class CompilerPipeline:
         # ── Append external function extern declarations to prototypes ──
         ext_funcs = codegen._collect_external_functions()
         if ext_funcs:
-            ext_lines = codegen._gen_extern_decls(ext_funcs)
+            ext_lines = codegen._gen_extern_decls(ext_funcs, record_status=False)
             if ext_lines:
                 # Insert before the closing #endif
                 proto_parts = generated_prototypes.rsplit("#endif", 1)
@@ -1152,6 +1152,44 @@ class CompilerPipeline:
                 print(f"    Project: src/  ({len(src_files)} files)")
                 for fn in sorted(src_files):
                     print(f"      {fn}")
+
+        # ── Write semantic status log ──
+        self._write_semantic_status_log(codegen, out_subdir)
+
+    def _write_semantic_status_log(self, codegen, out_subdir: str) -> None:
+        """Write semantic_status.log recording weak/placeholder semantics."""
+        from compiler.utils.semantic_status import format_semantic_status_log
+        records = getattr(codegen, 'semantic_status_records', [])
+        if not records:
+            return
+        # Scan output files to find where generated code appears
+        import os as _os
+        out_files: "list[str]" = []
+        for root, dirs, files in _os.walk(out_subdir):
+            for fn in files:
+                if fn.endswith('.c'):
+                    out_files.append(_os.path.join(root, fn))
+        # For each record, try to find generated_code in output files
+        for r in records:
+            for of_path in out_files:
+                try:
+                    with open(of_path, 'r', encoding='utf-8') as f:
+                        lines = f.readlines()
+                    for i, ln in enumerate(lines, 1):
+                        if r.generated_code and r.generated_code in ln:
+                            r.output_file = _os.path.relpath(of_path, _os.path.dirname(out_subdir))
+                            r.output_line = i
+                            break
+                    if r.output_line:
+                        break
+                except Exception:
+                    pass
+        # Write the log
+        log_path = _os.path.join(out_subdir, "semantic_status.log")
+        log_text = format_semantic_status_log(records, output_dir=out_subdir)
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(log_text)
+        print(f"语义状态日志已生成：{log_path}", flush=True)
 
     @staticmethod
     def _gen_common_header() -> str:

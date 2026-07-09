@@ -162,6 +162,9 @@ class FunctionCallExpr:
     """Function call expression."""
     name: str
     args: List["Expr"] = field(default_factory=list)
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -319,12 +322,18 @@ class VarDeclStmt:
 class DelayStmt:
     """Delay statement (simulation)."""
     cycles: Expr
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
 class EnqueueStmt:
     """Enqueue packet statement."""
     expr: Expr
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -334,6 +343,9 @@ class ReplaceStmt:
     from_byte: Expr        #  起始字节位置
     to_byte: Expr          #  结束字节位置
     source: Expr           #  替换用的值
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -342,6 +354,9 @@ class InsertStmt:
     value: Expr            #  要插入的值
     target: Expr           #  目标数组
     position: Expr         #  在哪个字节后插入
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -350,12 +365,18 @@ class RemoveStmt:
     target: Expr           #  目标数组
     from_byte: Expr        #  起始字节
     to_byte: Expr          #  结束字节
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
 class SendStmt:
     """Send packet statement."""
     expr: Expr
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass

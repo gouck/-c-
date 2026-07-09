@@ -26,6 +26,7 @@ from compiler.parser.ast_nodes import (
 )
 from compiler.semantic.symbol_table import SymbolTable
 from compiler.codegen.cpp_reg_driver_gen import _sanitise_c_name
+from compiler.utils.semantic_status import SemanticStatusRecord
 
 
 # C keywords that must be prefixed with __ in field access
@@ -149,6 +150,9 @@ class CCodeGenerator:
         self._table_way_bits: Dict[str, int] = {}
         # Auto-detect composite fields from reg map
         self._init_composite_fields()
+        # Semantic status records (weak semantics / placeholder semantics)
+        self.semantic_status_records: List[SemanticStatusRecord] = []
+        self._output_line_counter: int = 1  # current output line number
 
     def _init_composite_fields(self) -> None:
         """Scan reg_map for Hi/Lo field pairs and multi-part fields, add to _COMPOSITE_FIELDS."""
@@ -416,13 +420,13 @@ class CCodeGenerator:
     # Built-in macros/inlines that should NOT be treated as external functions
     _BUILTIN_FUNCTIONS = {"Max", "Max3", "FIELD_INDEX_GET", "BITFIELD_GET", "BITFIELD_SET"}
 
-    def _collect_external_functions(self) -> "dict[str, int]":
+    def _collect_external_functions(self) -> "dict[str, dict]":
         """Walk the AST and find function calls to external (non-user-defined) functions.
 
-        Returns a dict {function_name: max_arg_count}.
+        Returns a dict {function_name: {'max_args': int, 'calls': [(source_file, line, col, text), ...]}}.
         These functions need extern declarations, not inline bodies.
         """
-        ext_funcs: "dict[str, int]" = {}
+        ext_funcs: "dict[str, dict]" = {}
         if self.ast.model is None:
             return ext_funcs
 
@@ -440,8 +444,17 @@ class CCodeGenerator:
                 name = expr.name
                 if name not in user_funcs and name not in self._BUILTIN_FUNCTIONS:
                     n_args = len(expr.args) if expr.args else 0
-                    if name not in ext_funcs or n_args > ext_funcs[name]:
-                        ext_funcs[name] = n_args
+                    if name not in ext_funcs:
+                        ext_funcs[name] = {'max_args': n_args, 'calls': []}
+                    else:
+                        if n_args > ext_funcs[name]['max_args']:
+                            ext_funcs[name]['max_args'] = n_args
+                    # Record call site location
+                    src_file = getattr(expr, 'source_file', '') or ''
+                    src_line = getattr(expr, 'lineno', 0)
+                    src_col = getattr(expr, 'col_offset', 0)
+                    call_text = f"{name}(...)"
+                    ext_funcs[name]['calls'].append((src_file, src_line, src_col, call_text))
             # Recurse into compound expressions
             if isinstance(expr, BinaryOpExpr):
                 walk_expr(expr.left)
@@ -518,16 +531,40 @@ class CCodeGenerator:
 
         return ext_funcs
 
-    def _gen_extern_decls(self, ext_funcs: "dict[str, int]") -> List[str]:
-        """Generate extern declarations for external functions."""
+    def _gen_extern_decls(self, ext_funcs: "dict[str, dict]", record_status: bool = True) -> List[str]:
+        """Generate extern declarations for external functions.
+
+        Args:
+            ext_funcs: dict from _collect_external_functions.
+            record_status: If True, append SemanticStatusRecord for each function.
+        """
         lines: List[str] = []
         if not ext_funcs:
             return lines
         lines.append("/* External function declarations */")
         for fname in sorted(ext_funcs.keys()):
-            n_args = ext_funcs[fname]
+            info = ext_funcs[fname]
+            n_args = info['max_args']
             args = ", ".join(f"uint32_t arg{i}" for i in range(n_args)) if n_args > 0 else "void"
-            lines.append(f"extern uint32_t {fname}({args});")
+            generated = f"extern uint32_t {fname}({args});"
+            lines.append(generated)
+            if record_status:
+                calls = info.get('calls', [])
+                if calls:
+                    src_file, src_line, src_col, src_text = calls[0]
+                else:
+                    src_file, src_line, src_col, src_text = "", 0, 0, f"{fname}(...)"
+                self.semantic_status_records.append(SemanticStatusRecord(
+                    kind="external_function",
+                    name=fname,
+                    source_file=src_file,
+                    source_line=src_line,
+                    source_col=src_col,
+                    source_text=src_text,
+                    generated_code=generated,
+                    status="extern 声明；编译器不生成函数体",
+                    user_action="如需链接/运行，请在外部 C 文件或库中提供实现",
+                ))
         lines.append("")
         return lines
 
@@ -1819,12 +1856,25 @@ class CCodeGenerator:
         """update Table using value at index — emit as comment (hardware operation)."""
         # Use raw_text if available, else reconstruct from AST
         if stmt.raw_text:
-            return f"/* {stmt.raw_text} */"
-        # Reconstruct approximate original
-        actual_table = _TABLE_ALIASES.get(stmt.table_name, stmt.table_name)
-        idx_str = self._gen_expr(stmt.index)
-        val_str = self._gen_expr(stmt.value)
-        return f"/* update {actual_table} using {val_str} at {idx_str}; */"
+            result = f"/* {stmt.raw_text} */"
+        else:
+            actual_table = _TABLE_ALIASES.get(stmt.table_name, stmt.table_name)
+            idx_str = self._gen_expr(stmt.index)
+            val_str = self._gen_expr(stmt.value)
+            result = f"/* update {actual_table} using {val_str} at {idx_str}; */"
+        # Record semantic status
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="comment_statement",
+            name="update",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text=stmt.raw_text or f"update {stmt.table_name} ...",
+            generated_code=result,
+            status="仅保留为注释；不执行真实表写入",
+            user_action="如需行为模型，请手写 C 实现或扩展 compiler/codegen",
+        ))
+        return result
 
     def _gen_table_index(self, table_name: str, index_expr: Expr) -> str:
         """Generate a C expression for a table memory index.
@@ -1848,7 +1898,19 @@ class CCodeGenerator:
 
     def _gen_delay(self, stmt: DelayStmt) -> str:
         cycles_txt = self._gen_expr(stmt.cycles)
-        return f"/* Delay( {cycles_txt} ); */"
+        result = f"/* Delay( {cycles_txt} ); */"
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive",
+            name="Delay",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text=f"Delay({cycles_txt})",
+            generated_code=result,
+            status="仅保留为注释；不执行真实延迟",
+            user_action="如需运行级仿真，请补充 delay 行为模型",
+        ))
+        return result
 
     # ------------------------------------------------------------------
     # 硬件原语
@@ -1859,7 +1921,19 @@ class CCodeGenerator:
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
         src = self._gen_expr(stmt.source)
-        return f"/* Replace {target}[{fb}] to {target}[{tb}] using {src}; */"
+        result = f"/* Replace {target}[{fb}] to {target}[{tb}] using {src}; */"
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive",
+            name="Replace",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text=f"Replace {target}[{fb}] to {target}[{tb}] using {src}",
+            generated_code=result,
+            status="仅保留为注释；不执行真实包修改",
+            user_action="如需运行级仿真，请补充 replace_packet 行为模型",
+        ))
+        return result
 
     def _is_simple_lvalue(self, expr: Expr) -> bool:
         """Check if an expression can have its address taken."""
@@ -1885,20 +1959,64 @@ class CCodeGenerator:
         val = self._gen_expr(stmt.value)
         pos = self._gen_expr(stmt.position)
         target = self._gen_expr(stmt.target)
-        return f"/* Insert {val} after {target}[{pos}]; */"
+        result = f"/* Insert {val} after {target}[{pos}]; */"
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive", name="Insert",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text=f"Insert {val} after {target}[{pos}]",
+            generated_code=result,
+            status="仅保留为注释；不执行真实包修改",
+            user_action="如需运行级仿真，请补充 insert_packet 行为模型",
+        ))
+        return result
 
     def _gen_remove(self, stmt: RemoveStmt) -> str:
         target = self._gen_expr(stmt.target)
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
-        return f"/* remove {target}[{fb}] ... {target}[{tb}]; */"
+        result = f"/* remove {target}[{fb}] ... {target}[{tb}]; */"
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive", name="remove",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text=f"remove {target}[{fb}] ... {target}[{tb}]",
+            generated_code=result,
+            status="仅保留为注释；不执行真实包修改",
+            user_action="如需运行级仿真，请补充 remove_packet 行为模型",
+        ))
+        return result
 
     def _gen_enqueue(self, stmt: EnqueueStmt) -> str:
-        return '/* Enqueue PacketByte with updated header waiting for outgoing; */'
+        result = '/* Enqueue PacketByte with updated header waiting for outgoing; */'
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive", name="Enqueue",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text="Enqueue PacketByte with updated header waiting for outgoing",
+            generated_code=result,
+            status="仅保留为注释；不执行真实入队",
+            user_action="如需运行级仿真，请补充 enqueue_packet 行为模型",
+        ))
+        return result
 
     def _gen_send(self, stmt: SendStmt) -> str:
         """Comment-only: send ... packet {...}; preserved as-is."""
-        return '/* send packet { ... }; */'
+        result = '/* send packet { ... }; */'
+        self.semantic_status_records.append(SemanticStatusRecord(
+            kind="hardware_primitive", name="send",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            source_line=getattr(stmt, 'lineno', 0),
+            source_col=getattr(stmt, 'col_offset', 0),
+            source_text="send packet {...}",
+            generated_code=result,
+            status="仅保留为注释；不执行真实发送",
+            user_action="如需运行级仿真，请补充 send_packet 行为模型",
+        ))
+        return result
 
     def _gen_send_packet_buffer(self, concat: "ConcatExpr") -> str:
         """Build a local uint8_t buffer from concat parts, then send_packet.

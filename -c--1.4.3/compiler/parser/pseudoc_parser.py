@@ -864,16 +864,18 @@ class PseudoCParser:
 
     def _parse_delay(self) -> DelayStmt:
         """Delay(expr);"""
-        self._expect(TokenType.DELAY)
+        delay_tok = self._expect(TokenType.DELAY)
         self._expect(TokenType.LPAREN)
         cycles = self.parse_expression()
         self._expect(TokenType.RPAREN)
         self._expect(TokenType.SEMICOLON)
-        return DelayStmt(cycles=cycles)
+        return DelayStmt(cycles=cycles,
+                         lineno=delay_tok.line, col_offset=delay_tok.column,
+                         source_file=self.source_file)
 
     def _parse_replace(self) -> ReplaceStmt:
         """Replace X[from] to X[to] using source;   or   Replace X[pos] using source;"""
-        self._expect(TokenType.REPLACE)
+        repl_tok = self._expect(TokenType.REPLACE)
         # parse full expression: target[from_byte] (or target for no-index)
         target_expr = self.parse_expression()
         from_byte: Expr = IntLiteral(value=0)
@@ -898,11 +900,13 @@ class PseudoCParser:
             from_byte=from_byte,
             to_byte=to_byte,
             source=source,
+            lineno=repl_tok.line, col_offset=repl_tok.column,
+            source_file=self.source_file,
         )
 
     def _parse_insert(self) -> InsertStmt:
         """Insert value after X[pos];"""
-        self._expect(TokenType.INSERT)
+        ins_tok = self._expect(TokenType.INSERT)
         value = self.parse_expression()
         self._expect(TokenType.AFTER)
         target_expr = self.parse_expression()
@@ -912,11 +916,13 @@ class PseudoCParser:
             position = target_expr.index  #  index is now Expr
             base_target = target_expr.base
         self._expect(TokenType.SEMICOLON)
-        return InsertStmt(value=value, target=base_target, position=position)
+        return InsertStmt(value=value, target=base_target, position=position,
+                          lineno=ins_tok.line, col_offset=ins_tok.column,
+                          source_file=self.source_file)
 
     def _parse_remove(self) -> RemoveStmt:
         """remove X[from] ... X[to];"""
-        self._expect(TokenType.REMOVE)
+        rem_tok = self._expect(TokenType.REMOVE)
         target_expr = self.parse_expression()
         from_byte: Expr = IntLiteral(value=0)
         base_target: Expr = target_expr
@@ -929,25 +935,31 @@ class PseudoCParser:
         if isinstance(to_expr, BitIndexExpr):
             to_byte = to_expr.index
         self._expect(TokenType.SEMICOLON)
-        return RemoveStmt(target=base_target, from_byte=from_byte, to_byte=to_byte)
+        return RemoveStmt(target=base_target, from_byte=from_byte, to_byte=to_byte,
+                          lineno=rem_tok.line, col_offset=rem_tok.column,
+                          source_file=self.source_file)
 
     def _parse_send(self) -> SendStmt:
         """send ... { expr, ... };  — consume natural language, extract values."""
-        self._expect(TokenType.SEND)
+        send_tok = self._expect(TokenType.SEND)
         # skip natural-language words until '{' or ';'
         while not self._check(TokenType.LBRACE) and not self._check(TokenType.SEMICOLON) and not self._eof():
             self._advance()
         if self._check(TokenType.SEMICOLON):
             self._advance()
-            return SendStmt(expr=IdentifierExpr(name="send"))
+            return SendStmt(expr=IdentifierExpr(name="send"),
+                            lineno=send_tok.line, col_offset=send_tok.column,
+                            source_file=self.source_file)
         # let parse_expression() handle the { ... } concat
         _fields = self.parse_expression()
         self._expect(TokenType.SEMICOLON)
-        return SendStmt(expr=_fields)
+        return SendStmt(expr=_fields,
+                        lineno=send_tok.line, col_offset=send_tok.column,
+                        source_file=self.source_file)
 
     def _parse_enqueue(self) -> EnqueueStmt:
         """Enqueue ... ;  — consume natural language, extract target."""
-        self._expect(TokenType.ENQUEUE)
+        enq_tok = self._expect(TokenType.ENQUEUE)
         # skip natural-language words until ';'
         target_parts: List[str] = []
         while not self._check(TokenType.SEMICOLON) and not self._eof():
@@ -955,7 +967,9 @@ class PseudoCParser:
             target_parts.append(t.value)
         self._expect(TokenType.SEMICOLON)
         target_name = " ".join(target_parts) if target_parts else "enqueue"
-        return EnqueueStmt(expr=IdentifierExpr(name=target_name))
+        return EnqueueStmt(expr=IdentifierExpr(name=target_name),
+                           lineno=enq_tok.line, col_offset=enq_tok.column,
+                           source_file=self.source_file)
 
     # ==================================================================
     # Expression parsing (优先级攀升)
@@ -1226,7 +1240,9 @@ class PseudoCParser:
                         break
             self._expect(TokenType.RPAREN)
             if isinstance(base, IdentifierExpr):
-                return FunctionCallExpr(name=base.name, args=args)
+                return FunctionCallExpr(name=base.name, args=args,
+                    lineno=base.lineno, col_offset=base.col_offset,
+                    source_file=base.source_file)
             return FunctionCallExpr(name="<anon>", args=args)
 
         # postfix ++ / --
