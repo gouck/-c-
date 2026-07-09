@@ -903,7 +903,8 @@ class CCodeGenerator:
         lines.append(f"typedef struct {{")
         for f in sdef.fields:
             ct = self._type_to_c(f.field_type)
-            lines.append(f"    {ct} {f.name};")
+            c_name = _sanitise_c_name(f.name)
+            lines.append(f"    {ct} {c_name};")
         lines.append(f"}} {sdef.name}_t;")
         lines.append("")
         return lines

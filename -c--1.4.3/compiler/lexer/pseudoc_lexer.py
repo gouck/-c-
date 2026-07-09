@@ -455,6 +455,16 @@ class PseudoCLexer:
                     self._advance()
                 value = "0x" + hex_body
                 return self._make_token(TokenType.HEX_LITERAL, value, line, col)
+            # Digit-starting identifier: digits followed by alpha/underscore
+            # e.g., 12SubType, 12HdrProtocol, 3foo
+            if self._current().isalpha() or self._current() == "_":
+                ident = int_body
+                while self.pos < len(self.source) and (
+                    self._current().isalnum() or self._current() == "_"
+                ):
+                    ident += self._current()
+                    self._advance()
+                return self._make_token(TokenType.IDENTIFIER, ident, line, col)
             return self._make_token(TokenType.INT_LITERAL, int_body, line, col)
 
         # Restore position if nothing matched
