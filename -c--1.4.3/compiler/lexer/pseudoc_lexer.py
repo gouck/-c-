@@ -234,7 +234,7 @@ class PseudoCLexer:
         self.pos: int = 0
         self.line: int = 1
         self.column: int = 1
-        self._unknown_keywords: set[str] = set()
+        self._unknown_keywords: Dict[str, list] = {}  # name -> [(line, column), ...]
 
     # ------------------------------------------------------------------
     # Character-level helpers
@@ -494,7 +494,7 @@ class PseudoCLexer:
         # ║  未识别关键字收集 — 大写开头的单词可能是未注册的扩展语法    ║
         # ╚══════════════════════════════════════════════════════════╝
         if ident and ident[0].isupper() and ident.lower() not in _KEYWORDS:
-            self._unknown_keywords.add(ident)
+            self._unknown_keywords.setdefault(ident, []).append((line, col))
 
         return self._make_token(TokenType.IDENTIFIER, ident, line, col)
 

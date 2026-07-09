@@ -246,6 +246,7 @@ class TabLexer:
                     "decode_pattern": parts[5].strip(),
                     "description": parts[6].strip(),
                     "fields": [],
+                    "src_line": lineno,
                 }
                 result["mem_tables"].append(entry)
                 idx += 1
@@ -294,6 +295,7 @@ class TabLexer:
                     "decode_pattern": parts[3].strip(),
                     "description": parts[4].strip(),
                     "fields": [],
+                    "src_line": lineno,
                 }
                 result["registers"].append(reg)
                 idx += 1

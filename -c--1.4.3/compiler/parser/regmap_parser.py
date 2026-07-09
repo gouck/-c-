@@ -206,6 +206,8 @@ class RegMapParser:
             decode_pattern=mt_dict["decode_pattern"],
             description=mt_dict["description"],
             fields=fields,
+            src_line=int(mt_dict.get("src_line", 0)),
+            src_file=str(mt_dict.get("src_file", "")),
         )
 
     # ------------------------------------------------------------------
@@ -254,4 +256,6 @@ class RegMapParser:
             decode_pattern=reg_dict["decode_pattern"],
             description=reg_dict["description"],
             fields=fields,
+            src_line=int(reg_dict.get("src_line", 0)),
+            src_file=str(reg_dict.get("src_file", "")),
         )

@@ -116,7 +116,8 @@ class PseudoCParser:
         model = parser.parse()   # → PseudoCModel
     """
 
-    def __init__(self, tokens: List[Token], syntax_features: Optional[Dict[str, bool]] = None) -> None:
+    def __init__(self, tokens: List[Token], syntax_features: Optional[Dict[str, bool]] = None,
+                 source_file: str = "") -> None:
         self.tokens: List[Token] = tokens
         self.pos: int = 0
         self._in_switch: bool = False  #  context flag for case labels
@@ -124,6 +125,7 @@ class PseudoCParser:
         # Track whether bit_concat-related syntax was used (for warning when not enabled)
         self._bit_concat_used: bool = False
         self._warnings: List[str] = []
+        self.source_file: str = source_file  # Source file name for AST location tracking
 
     # ==================================================================
     # Token helpers
@@ -498,7 +500,9 @@ class PseudoCParser:
             op_tok = self._advance()
             operand = self.parse_expression()
             self._expect(TokenType.SEMICOLON)
-            return IncDecStmt(op=op_tok.value, operand=operand, prefix=True)
+            return IncDecStmt(op=op_tok.value, operand=operand, prefix=True,
+                              lineno=op_tok.line, col_offset=op_tok.column,
+                              source_file=self.source_file)
 
         # -- expression statement (literal-starting, function call, etc.) --
         expr = self.parse_expression()
@@ -551,11 +555,12 @@ class PseudoCParser:
                     hi = hi_expr.value if isinstance(hi_expr, IntLiteral) else 0
                     lo = lo_expr.value if isinstance(lo_expr, IntLiteral) else 0
                     lhs = BitSliceExpr(
-                        base=IdentifierExpr(name=name_tok.value),
+                        base=IdentifierExpr(name=name_tok.value, lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file),
                         hi_bit=hi,
                         lo_bit=lo,
+                        lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file,
                     )
-                    return AssignStmt(lhs=lhs, rhs=rhs)
+                    return AssignStmt(lhs=lhs, rhs=rhs, lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file)
                 return result
             except ParseError:
                 self.pos = saved_pos
@@ -580,7 +585,10 @@ class PseudoCParser:
                 self._bit_concat_used = True
             rhs = self.parse_expression()
             self._expect(TokenType.SEMICOLON)
-            return AssignStmt(lhs=lhs, rhs=rhs)
+            return AssignStmt(lhs=lhs, rhs=rhs,
+                              lineno=getattr(lhs, 'lineno', 0) or self._peek().line,
+                              col_offset=getattr(lhs, 'col_offset', 0) or self._peek().column,
+                              source_file=self.source_file)
 
         # -- Compound assignment --
         for ctt, op_str in _COMPOUND_ASSIGN_OPS.items():
@@ -588,7 +596,9 @@ class PseudoCParser:
                 self._advance()
                 rhs = self.parse_expression()
                 self._expect(TokenType.SEMICOLON)
-                return CompoundAssignStmt(op=op_str, lhs=lhs, rhs=rhs)
+                return CompoundAssignStmt(op=op_str, lhs=lhs, rhs=rhs,
+                                          lineno=self._peek().line, col_offset=self._peek().column,
+                                          source_file=self.source_file)
 
         # -- 后缀自增/自减 --
         if self._check(TokenType.INC) or self._check(TokenType.DEC):
@@ -632,7 +642,9 @@ class PseudoCParser:
         hi_val = self._expr_to_int(_hi)
         lo_val = self._expr_to_int(_lo)
         return VarDeclStmt(name=name_tok.value, init=init,
-                           hi_bit=hi_val, lo_bit=lo_val)
+                           hi_bit=hi_val, lo_bit=lo_val,
+                           lineno=name_tok.line, col_offset=name_tok.column,
+                           source_file=self.source_file)
 
     # ==================================================================
     # Table read / write
@@ -989,7 +1001,7 @@ class PseudoCParser:
         # -- identifier --
         if tt == TokenType.IDENTIFIER:
             tok = self._advance()
-            return IdentifierExpr(name=tok.value)
+            return IdentifierExpr(name=tok.value, lineno=tok.line, col_offset=tok.column, source_file=self.source_file)
 
         # -- 整数字面量 --
         if tt == TokenType.INT_LITERAL:
@@ -1016,23 +1028,27 @@ class PseudoCParser:
             # parse N'bXXXX, N'hXXXX, or N'dXXXX
             val: int = 0
             width: int = 0
+            radix: str = 'd'
             v_lower = v.lower()
             if "'b" in v_lower:
                 width_str, _, bits = v_lower.partition("'b")
                 width = int(width_str) if width_str.isdigit() else len(bits)
                 bits = bits.replace("_", "").replace("?", "0")
                 val = int(bits, 2)
+                radix = 'b'
             elif "'h" in v_lower:
                 width_str, _, hex_part = v_lower.partition("'h")
                 width = int(width_str) if width_str.isdigit() else 0
                 hex_part = hex_part.replace("_", "")
                 val = int(hex_part, 16)
+                radix = 'h'
             elif "'d" in v_lower:
                 width_str, _, dec_part = v_lower.partition("'d")
                 width = int(width_str) if width_str.isdigit() else 0
                 dec_part = dec_part.replace("_", "")
                 val = int(dec_part, 10)
-            return BinLiteral(value=val, width=width)
+                radix = 'd'
+            return BinLiteral(value=val, width=width, radix=radix)
 
         # -- 括号表达式 --
         if tt == TokenType.LPAREN:
@@ -1043,7 +1059,7 @@ class PseudoCParser:
 
         # -- 拼接: { expr, ... }  or  { expr, ..., expr }  or  { .field = val, ... } --
         if tt == TokenType.LBRACE:
-            self._advance()
+            lb_tok = self._advance()  # consume '{', capture for location
             # Check for designated field initializer: { .field = value, .field = value }
             if self._check(TokenType.DOT):
                 items: List[FieldInitItem] = []
@@ -1078,7 +1094,7 @@ class PseudoCParser:
                     if not self._match(TokenType.COMMA):
                         break
             self._expect(TokenType.RBRACE)
-            return ConcatExpr(parts=parts)
+            return ConcatExpr(parts=parts, lineno=lb_tok.line, col_offset=lb_tok.column, source_file=self.source_file)
 
         # -- 一元前缀运算符 --
         if tt in _UNARY_PREFIX:
@@ -1131,7 +1147,8 @@ class PseudoCParser:
             else:
                 field_tok = self._expect(TokenType.IDENTIFIER)
                 return FieldAccessExpr(base=base, field=field_tok.value,
-                                       lineno=field_tok.line, col_offset=field_tok.column)
+                                       lineno=field_tok.line, col_offset=field_tok.column,
+                                       source_file=self.source_file)
 
         if tt == TokenType.LBRACKET:
             self._advance()
@@ -1148,9 +1165,13 @@ class PseudoCParser:
                 hi_val = self._expr_to_int(first)
                 lo_val = self._expr_to_int(second)
                 if hi_val is not None and lo_val is not None:
-                    return BitSliceExpr(base=base, hi_bit=hi_val, lo_bit=lo_val)
+                    return BitSliceExpr(base=base, hi_bit=hi_val, lo_bit=lo_val,
+                                        lineno=self._peek().line, col_offset=self._peek().column,
+                                        source_file=self.source_file)
                 # 回退方案: keep as generic
-                return BitSliceExpr(base=base, hi_bit=0, lo_bit=0)
+                return BitSliceExpr(base=base, hi_bit=0, lo_bit=0,
+                                    lineno=self._peek().line, col_offset=self._peek().column,
+                                    source_file=self.source_file)
             else:
                 self._expect(TokenType.RBRACKET)
                 # BitIndexExpr: base[index] — index is now an expression

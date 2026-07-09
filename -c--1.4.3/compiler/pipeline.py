@@ -203,8 +203,9 @@ class CompilerPipeline:
             try:
                 data = lexer.tokenize()
             except Exception as e:
-                print(f"    Skipping {_os.path.basename(rp)}: {e}")
-                continue
+                msg = f"ERROR: 寄存器文件解析失败: {_os.path.basename(rp)}\n  {e}"
+                print(msg, flush=True)
+                raise CompilationError(msg) from e
             self._individual_reg_data.append(data)
             if first_config:
                 merged_data["config"] = data.get("config", {})
@@ -223,14 +224,28 @@ class CompilerPipeline:
 
         # ── 2.  lex all spec files (.h first, then .c) ──
         all_texts: List[str] = []
+        # Build a source line map: merged_line -> (source_file, source_line)
+        self._source_line_map: Dict[int, tuple] = {}
+        merged_line_num = 1
         for hf in self.h_files:
             with open(hf, "r", encoding="utf-8") as f:
                 text = f.read()
             all_texts.append(f"/* @8m-file: {_os.path.basename(hf)} */\n{text}")
+            # Count lines in this chunk
+            num_lines = text.count('\n') + 2  # +1 for marker, +1 for text final
+            fname = _os.path.basename(hf)
+            for offset in range(num_lines):
+                self._source_line_map[merged_line_num + offset] = (fname, offset + 1)
+            merged_line_num += num_lines
         for cf in self.c_files:
             with open(cf, "r", encoding="utf-8") as f:
                 text = f.read()
             all_texts.append(f"/* @8m-file: {_os.path.basename(cf)} */\n{text}")
+            num_lines = text.count('\n') + 2
+            fname = _os.path.basename(cf)
+            for offset in range(num_lines):
+                self._source_line_map[merged_line_num + offset] = (fname, offset + 1)
+            merged_line_num += num_lines
 
         merged_spec = "\n".join(all_texts)
         spec_lexer = PseudoCLexer(merged_spec)
@@ -240,7 +255,7 @@ class CompilerPipeline:
             n_files = len(self.h_files) + len(self.c_files)
             print(f"    Spec files: {n_files} files ({len(self.h_files)} .h + {len(self.c_files)} .c)")
             print(f"    Merged tokens: {len(tokens)} ({len(self.spec_tokens)} non-NEWLINE)")
-        self.unknown_keywords = getattr(spec_lexer, '_unknown_keywords', set())
+        self.unknown_keywords = getattr(spec_lexer, '_unknown_keywords', {})
 
     # ==================================================================
     # Phase 1.5 – Extensions
@@ -256,12 +271,21 @@ class CompilerPipeline:
         )
         import os as _os
 
-        source_dir = _os.path.join(
-            _os.path.dirname(_os.path.dirname(_os.path.abspath(self.spec_path))),
-            'source'
-        )
-        if not _os.path.isdir(source_dir):
-            source_dir = _os.path.join(_os.path.dirname(_os.path.abspath(self.spec_path)), 'source')
+        spec_abs = _os.path.abspath(self.spec_path)
+        spec_dir = _os.path.dirname(spec_abs)
+        # 候选目录：spec 文件自身目录 → 上级/source → 上上级/source
+        candidates = [
+            spec_dir,
+            _os.path.join(_os.path.dirname(spec_dir), 'source'),
+            _os.path.join(_os.path.dirname(_os.path.dirname(spec_dir)), 'source'),
+        ]
+        source_dir = ""
+        for d in candidates:
+            if _os.path.isdir(d):
+                source_dir = d
+                break
+        if not source_dir:
+            source_dir = spec_dir  # 最终回退
 
         self.loaded_extensions = load_extensions(source_dir)
         self.extra_keywords = get_keywords_from_extensions(self.loaded_extensions)
@@ -309,10 +333,32 @@ class CompilerPipeline:
                     name_to_files.setdefault(r.name, []).append(fname)
             conflicts = {n: fs for n, fs in name_to_files.items() if len(fs) > 1}
             if conflicts:
-                print("ERROR: Duplicate table/register names across reg files:")
+                error_list = []
                 for name, files in conflicts.items():
-                    print(f"  · {name}  defined in: {', '.join(files)}")
-                raise CompilationError("Duplicate table/register names")
+                    # Find line numbers for this table/register name
+                    locs = []
+                    for j, rm in enumerate(self._individual_reg_maps):
+                        fn = _os.path.basename(self.reg_paths[j]) if j < len(self.reg_paths) else "reg_map"
+                        if fn in files:
+                            for t in rm.mem_tables:
+                                if t.name == name and getattr(t, 'src_line', 0) > 0:
+                                    locs.append(f"{fn} 第 {t.src_line} 行")
+                                    break
+                            else:
+                                for r in rm.registers:
+                                    if r.name == name and getattr(r, 'src_line', 0) > 0:
+                                        locs.append(f"{fn} 第 {r.src_line} 行")
+                                        break
+                    loc_str = ", ".join(locs) if locs else ", ".join(files)
+                    line = f"表/寄存器 '{name}' 在多个文件中重复定义: {loc_str}"
+                    print(f"  · {line}")
+                    error_list.append(line)
+                msg = "ERROR: 多个寄存器文件中存在同名表/寄存器\n" + "\n".join(f"  · {e}" for e in error_list)
+                print(msg, flush=True)
+                log_path = self._write_error_log("Phase 2: Parsing",
+                    "多个寄存器文件存在同名表/寄存器", error_list)
+                print(f"错误日志已生成：{log_path}", flush=True)
+                raise CompilationError(msg)
 
         # ── Field name validation: first character must be lowercase ──
         field_errors: List[str] = []
@@ -355,11 +401,62 @@ class CompilerPipeline:
 
         # Pseudo-C → parse each .c file independently, then merge
         # First .c file sets the primary ast; additional .c files contribute
-        spec_parser = PseudoCParser(self.spec_tokens, syntax_features=self.syntax_features)
+        spec_parser = PseudoCParser(self.spec_tokens, syntax_features=self.syntax_features,
+                                     source_file=self.c_files[0] if self.c_files else "")
         self.spec_ast = spec_parser.parse()
         if self.verbose:
             print(f"    Pseudo-C model: {len(self.spec_ast.processes)} processes, "
                   f"{len(self.spec_ast.functions)} functions")
+
+        # ── Duplicate process/function name check ──
+        proc_names: Dict[str, list] = {}
+        func_names: Dict[str, list] = {}
+        if self.spec_ast:
+            for proc in self.spec_ast.processes:
+                proc_names.setdefault(proc.name, []).append(proc)
+            for func in self.spec_ast.functions:
+                func_names.setdefault(func.name, []).append(func)
+
+        dup_errors: List[str] = []
+        for name, procs in proc_names.items():
+            if len(procs) > 1:
+                dup_errors.append(f"重复的 process 名 '{name}'（出现 {len(procs)} 次）")
+        for name, funcs in func_names.items():
+            if len(funcs) > 1:
+                dup_errors.append(f"重复的 function 名 '{name}'（出现 {len(funcs)} 次）")
+
+        if dup_errors:
+            detail = "\n".join(dup_errors)
+            msg = f"ERROR: 重复的 process/function 定义：\n{detail}"
+            print(msg, flush=True)
+            log_path = self._write_error_log("Phase 2: Parsing", "重复定义", dup_errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
+            raise CompilationError(msg)
+
+        # ── Duplicate struct/global name check ──
+        dup_type_errors: List[str] = []
+        if self.spec_ast:
+            struct_names: Dict[str, int] = {}
+            for s in self.spec_ast.structs:
+                struct_names[s.name] = struct_names.get(s.name, 0) + 1
+            for name, cnt in struct_names.items():
+                if cnt > 1:
+                    dup_type_errors.append(f"重复的 struct 类型名 '{name}'（出现 {cnt} 次）")
+
+            global_names: Dict[str, int] = {}
+            for g in self.spec_ast.globals:
+                global_names[g.name] = global_names.get(g.name, 0) + 1
+            for name, cnt in global_names.items():
+                if cnt > 1:
+                    dup_type_errors.append(f"重复的全局变量名 '{name}'（出现 {cnt} 次）")
+
+        if dup_type_errors:
+            detail = "\n".join(dup_type_errors)
+            msg = f"ERROR: 重复的类型/变量定义：\n{detail}"
+            print(msg, flush=True)
+            log_path = self._write_error_log("Phase 2: Parsing", "重复类型/变量定义", dup_type_errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
+            raise CompilationError(msg)
 
         # ── Per-file parsing for multi-file inputs (all modes) ──
         if len(self.c_files) > 1:
@@ -414,17 +511,6 @@ class CompilerPipeline:
           - reg_map register names (L2AgingCtl, PriorAssignCtl, ...)
           - struct type names (CtlAclQosLookup, PI, ...)
         """
-        # Build whitelist
-        whitelist: set[str] = set()
-        if self.reg_map:
-            for t in self.reg_map.mem_tables:
-                whitelist.add(t.name)
-            for r in self.reg_map.registers:
-                whitelist.add(r.name)
-        if self.spec_ast:
-            for s in self.spec_ast.structs:
-                whitelist.add(s.name)
-
         errors: List[str] = []
 
         def walk_stmt(stmt) -> None:
@@ -465,14 +551,13 @@ class CompilerPipeline:
             def _check_field(fe: FieldAccessExpr) -> None:
                 if not fe.field or not fe.field[0].isupper():
                     return
-                # Check if base is a whitelisted name
+                # Check if base is a whitelisted name (table/register/struct)
+                # Note: only the BASE name is whitelisted for uppercase, not the field
                 base_name = ""
                 if hasattr(fe, 'base') and hasattr(fe.base, 'name'):
                     base_name = fe.base.name
                 elif hasattr(fe, 'obj') and hasattr(fe.obj, 'name'):
                     base_name = fe.obj.name
-                if base_name in whitelist:
-                    return  # whitelisted uppercase allowed
                 lowered = fe.field[0].lower() + fe.field[1:]
                 # Build location: lineno+col if available, else base.field
                 src_file = self.c_files[0] if self.c_files else (self.spec_path or "")
@@ -563,13 +648,61 @@ class CompilerPipeline:
             text_with_marker = f"/* @8m-file: {_os.path.basename(cf)} */\n{text}"
             lexer = PseudoCLexer(text_with_marker)
             tokens = [t for t in lexer.tokenize() if t.type != TokenType.NEWLINE]
-            parser = PseudoCParser(tokens, syntax_features=self.syntax_features)
+            parser = PseudoCParser(tokens, syntax_features=self.syntax_features, source_file=cf)
             pmodel = parser.parse()
             self._per_file_asts.append((cf, pmodel))
             if self.verbose:
                 print(f"    Per-file [{_os.path.basename(cf)}]: "
                       f"{len(pmodel.processes)} processes, "
                       f"{len(pmodel.functions)} functions")
+
+    def _resolve_source_line(self, merged_line: int) -> tuple:
+        """Map a merged file line number back to (source_file, source_line)."""
+        if hasattr(self, '_source_line_map') and merged_line in self._source_line_map:
+            return self._source_line_map[merged_line]
+        if self.c_files:
+            return (os.path.basename(self.c_files[0]), merged_line)
+        return ("", merged_line)
+
+    def _format_diagnostics(self, diags: list) -> str:
+        """Format a list of Diagnostic objects with source location and context."""
+        import os as _os2
+        lines = []
+        # Try to read source files for context lines
+        file_cache: dict = {}
+        for d in diags:
+            fname = d.file
+            line_no = d.line
+            # Resolve merged line to original file if needed
+            if not fname and line_no > 0 and hasattr(self, '_source_line_map'):
+                mapped = self._source_line_map.get(line_no)
+                if mapped:
+                    fname, line_no = mapped
+                    d.file = fname
+                    d.line = line_no
+            # Read source line if not already set
+            if not d.source_line and fname and line_no > 0:
+                if fname not in file_cache:
+                    # Try to find the file — match by full path or basename
+                    for src_path in (self.c_files + self.h_files):
+                        src_abs = _os2.path.abspath(src_path)
+                        if (src_path == fname or _os2.path.basename(src_path) == fname
+                                or src_abs == _os2.path.abspath(fname)
+                                or src_path.endswith(fname)):
+                            try:
+                                with open(src_path, 'r', encoding='utf-8') as f:
+                                    file_cache[fname] = f.read().split('\n')
+                            except Exception:
+                                file_cache[fname] = []
+                            break
+                    if fname not in file_cache:
+                        file_cache[fname] = []
+                file_lines = file_cache.get(fname, [])
+                if 0 < line_no <= len(file_lines):
+                    d.source_line = file_lines[line_no - 1].rstrip()
+            lines.append(d.format_full())
+            lines.append("")
+        return "\n".join(lines)
 
     # ==================================================================
     # Phase 3 – Semantic analysis
@@ -584,7 +717,17 @@ class CompilerPipeline:
                           syntax_features=self.syntax_features)
         if self.verbose:
             print(f"    Type check: {len(checker.errors)} errors, "
-                  f"{len(checker.warnings)} warnings")
+                  f"{len(checker.hard_errors)} hard, {len(checker.warnings)} warnings")
+
+        if checker.hard_errors:
+            # Resolve source locations and format diagnostics
+            formatted = self._format_diagnostics(checker.hard_errors)
+            msg = f"ERROR: 语义检查发现 {len(checker.hard_errors)} 个严重错误\n{formatted}"
+            print(msg, flush=True)
+            log_path = self._write_error_log("Phase 3: Semantic", "语义检查严重错误",
+                                              [d.message for d in checker.hard_errors])
+            print(f"错误日志已生成：{log_path}", flush=True)
+            raise CompilationError(msg)
 
     # ==================================================================
     # Phase 4 & 5 – 占位
@@ -623,7 +766,15 @@ class CompilerPipeline:
         if hasattr(self, 'loaded_extensions') and self.loaded_extensions:
             loaded_kw_set = {e.keyword for e in self.loaded_extensions if e.keyword}
         if hasattr(self, 'unknown_keywords') and self.unknown_keywords:
-            truly_unknown = self.unknown_keywords - loaded_kw_set
+            # unknown_keywords is now dict[str, list[(line, col)]] from the lexer
+            if isinstance(self.unknown_keywords, set):
+                # Backward compat: old-style set
+                truly_unknown_set = self.unknown_keywords - loaded_kw_set
+                unknown_loc: Dict[str, list] = {kw: [] for kw in truly_unknown_set}
+            else:
+                truly_unknown_set = {kw for kw in self.unknown_keywords if kw not in loaded_kw_set}
+                unknown_loc = {kw: locs for kw, locs in self.unknown_keywords.items()
+                               if kw in truly_unknown_set}
             reg_names = set()
             if self.reg_data:
                 for t in self.reg_data.get('mem_tables', []):
@@ -636,9 +787,57 @@ class CompilerPipeline:
                 'ParserResult', 'DsMacFwd', 'DsMacLrn', 'DsMacAing',
                 'DsDestPort', 'Detect', 'Loop',
             }
-            truly_unknown -= known_ids
-            if truly_unknown:
-                self._report_unknown_syntax(truly_unknown)
+            # 加入 reg_map 中所有 table/register 的 name 和 full_name
+            if self.reg_map:
+                for t in self.reg_map.mem_tables:
+                    known_ids.add(t.name)
+                    known_ids.add(t.full_name)
+                    for attr in (t.name, t.full_name):
+                        if attr.startswith('Ds') and len(attr) > 2:
+                            known_ids.add(attr[2:])
+                for r in self.reg_map.registers:
+                    known_ids.add(r.name)
+                    known_ids.add(r.full_name)
+                    for attr in (r.name, r.full_name):
+                        if attr.startswith('Ds') and len(attr) > 2:
+                            known_ids.add(attr[2:])
+            # 加入伪代码 .h 中定义的结构体名和全局变量（实例）名
+            if self.spec_ast:
+                for s in self.spec_ast.structs:
+                    known_ids.add(s.name)
+                for g in self.spec_ast.globals:
+                    known_ids.add(g.name)
+            truly_unknown_set -= known_ids
+            if truly_unknown_set:
+                self._report_unknown_syntax(truly_unknown_set)
+                # Build error list with location info
+                error_list = []
+                for kw in sorted(truly_unknown_set):
+                    locs = unknown_loc.get(kw, [])
+                    if locs:
+                        # Map merged line to original file
+                        loc_strs = []
+                        for line_no, col_no in locs[:3]:  # Show first 3 locations
+                            fname, real_line = self._resolve_source_line(line_no)
+                            loc_strs.append(f"{fname}:{real_line}:{col_no}")
+                        loc_info = ", ".join(loc_strs)
+                        error_list.append(f"未知语法元素 '{kw}' 缺少 .ext 注册（位置: {loc_info}）")
+                    else:
+                        error_list.append(f"未知语法元素 '{kw}' 缺少 .ext 注册")
+                msg_lines = ["ERROR: 发现未注册的语法元素，请创建对应 .ext 文件"]
+                for kw in sorted(truly_unknown_set):
+                    locs = unknown_loc.get(kw, [])
+                    if locs:
+                        fname, real_line = self._resolve_source_line(locs[0][0])
+                        msg_lines.append(f"  · {kw}（首次出现在 {fname} 第 {real_line} 行）")
+                    else:
+                        msg_lines.append(f"  · {kw}")
+                msg = "\n".join(msg_lines)
+                print(msg, flush=True)
+                log_path = self._write_error_log("Phase 6: Codegen",
+                    "未注册的语法元素", error_list)
+                print(f"错误日志已生成：{log_path}", flush=True)
+                raise CompilationError(msg)
 
         _os.makedirs(self.output_dir, exist_ok=True)
 
@@ -758,6 +957,16 @@ class CompilerPipeline:
             # -- generated_prototypes.h --
             with open(_os.path.join(inc_dir, "generated_prototypes.h"), "w", encoding="utf-8") as f:
                 f.write(generated_prototypes)
+
+            # -- generated_user_types.h (struct typedefs + extern declarations) --
+            user_types_h = codegen.generate_user_types_h()
+            with open(_os.path.join(inc_dir, "generated_user_types.h"), "w", encoding="utf-8") as f:
+                f.write(user_types_h)
+
+            # -- generated_user_globals.c (global variable definitions) --
+            user_globals_c = codegen.generate_user_globals_c()
+            with open(_os.path.join(src_dir, "generated_user_globals.c"), "w", encoding="utf-8") as f:
+                f.write(user_globals_c)
 
             # -- Per-register driver files (use individual reg maps) --
             for i, rp in enumerate(self.reg_paths):

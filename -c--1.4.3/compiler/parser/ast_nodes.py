@@ -52,6 +52,9 @@ Type = Union[BitVectorType, BoolType, StructType, ArrayType]
 class IdentifierExpr:
     """Variable or parameter reference."""
     name: str
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -62,9 +65,10 @@ class IntLiteral:
 
 @dataclass
 class BinLiteral:
-    """Binary literal (e.g. 0b1010)."""
+    """Binary / Verilog-style literal (e.g. 0b1010, 4'd10, 8'hFF)."""
     value: int
     width: int
+    radix: str = 'd'  # 'b', 'd', or 'h'
 
 
 @dataclass
@@ -96,6 +100,7 @@ class FieldAccessExpr:
     field: str
     lineno: int = 0
     col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -104,6 +109,9 @@ class BitSliceExpr:
     base: "Expr"
     hi_bit: int
     lo_bit: int
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -131,6 +139,9 @@ class CompositeFieldExpr:
 class ConcatExpr:
     """Bit 拼接 expression."""
     parts: List["Expr"] = field(default_factory=list)
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -234,6 +245,9 @@ class AssignStmt:
     """Simple assignment: lhs = rhs."""
     lhs: Expr
     rhs: Expr
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -242,6 +256,9 @@ class CompoundAssignStmt:
     op: str
     lhs: Expr
     rhs: Expr
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -250,6 +267,9 @@ class IncDecStmt:
     op: str      #  "++" or "--"
     operand: Expr
     prefix: bool = True
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -283,6 +303,9 @@ class VarDeclStmt:
     # Bit-slice range for declarations like x[31:0] = expr
     hi_bit: Optional[int] = None
     lo_bit: Optional[int] = None
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -435,6 +458,8 @@ class MemTableDecl:
     decode_pattern: str
     description: str
     fields: List[FieldDecl] = field(default_factory=list)
+    src_line: int = 0
+    src_file: str = ""
 
 
 @dataclass
@@ -446,6 +471,8 @@ class RegisterDecl:
     decode_pattern: str
     description: str
     fields: List[FieldDecl] = field(default_factory=list)
+    src_line: int = 0
+    src_file: str = ""
 
 
 @dataclass

@@ -411,6 +411,95 @@ class CCodeGenerator:
         buf.append("")
 
     # ==================================================================
+    # Cross-function shared variable detection & typing
+    # ==================================================================
+
+    def _compute_cross_func_vars(self) -> "set[str]":
+        """Return the set of variable names that are shared across >1 function.
+
+        These must be defined once globally (in generated_user_globals.c) and
+        declared extern (in generated_user_types.h) for project mode.
+        """
+        # ── Build declared_names from ast.globals and ast.structs ──
+        declared_names: set[str] = set()
+        if hasattr(self.ast, 'structs') and self.ast.structs:
+            for sdef in self.ast.structs:
+                declared_names.add(sdef.name)
+        if hasattr(self.ast, 'globals') and self.ast.globals:
+            for g in self.ast.globals:
+                declared_names.add(g.name)
+
+        cross_func_vars: set[str] = set()
+        if self.ast.model is not None:
+            func_names: "dict[str, set[str]]" = {}
+            for func in self.ast.model.functions:
+                names: set[str] = set()
+                if func.body is not None:
+                    self._walk_collect_names(func.body, names)
+                names = {n for n in names if " " not in n and not n.startswith("_")}
+                func_names[func.name] = names
+            all_names: "dict[str, int]" = {}
+            for names in func_names.values():
+                for n in names:
+                    all_names[n] = all_names.get(n, 0) + 1
+            for n, cnt in all_names.items():
+                if cnt > 1:
+                    cross_func_vars.add(n)
+
+        # Also add well-known shared variables
+        cross_func_vars.update({
+            "piSrcPort", "piPktLength", "piDestPort",
+            "piVlanId", "piPrior", "piOutNoVlan", "piPktTagged",
+            "piIsLoopDetect", "piLoopTtl",
+        })
+
+        # ── Deduplicate ──
+        cross_func_vars -= declared_names
+
+        # Collect global table-read entry variable names
+        all_global_tables: "dict[str, str]" = {}
+        if self.ast.model is not None:
+            for func in self.ast.model.functions:
+                self._collect_table_read_types(func.body, all_global_tables)
+            for proc in self.ast.model.processes:
+                self._collect_table_read_types(proc.body, all_global_tables)
+        all_global_tables.setdefault("DsDestPort", "DsPort_entry_t")
+        cross_func_vars -= set(all_global_tables.keys())
+
+        cross_func_vars -= {"PacketByte", "PacketByte0", "PacketByte5", "PacketByte6",
+                            "PacketByte11", "PacketByte12", "PacketByte13"}
+        cross_func_vars = {n for n in cross_func_vars if self._is_packet_byte_index(n) is None}
+        _KNOWN_REGISTERS = {
+            "L2AgingCtl", "L2LearnCtl", "LoopDetectCtl", "MirrorCtl",
+            "PriorAssignCtl", "StormCfgCtl", "VlanIdCamCtl",
+        }
+        cross_func_vars -= _KNOWN_REGISTERS
+        cross_func_vars = {n for n in cross_func_vars if not n.startswith("Ds") or n in {
+            "DsDestPort", "DsMacFwd", "DsMacLrn", "DsMacAing",
+        }}
+        cross_func_vars = {n for n in cross_func_vars if not self._is_register_name(n)}
+
+        self._cross_func_vars = cross_func_vars
+        return cross_func_vars
+
+    def _cross_func_var_c_type(self, vname: str) -> str:
+        """Return the C type for a cross-function shared variable."""
+        w = _KNOWN_VAR_WIDTHS.get(vname, 0)
+        # Also check _var_widths (populated during pre-scan)
+        if w == 0 and hasattr(self, '_var_widths'):
+            w = self._var_widths.get(vname, 0)
+        if w <= 0:
+            return "uint32_t"
+        if w <= 8:
+            return "uint8_t"
+        elif w <= 16:
+            return "uint16_t"
+        elif w <= 32:
+            return "uint32_t"
+        else:
+            return "uint64_t"
+
+    # ==================================================================
     # Runtime I/O (split for multi-file projects)
     # ==================================================================
 
@@ -490,6 +579,7 @@ class CCodeGenerator:
         if is_project_file:
             buf.append('#include "reg_drv_common.h"')
             buf.append('#include "generated_prototypes.h"')
+            buf.append('#include "generated_user_types.h"')
             for dh in self.drv_headers:
                 buf.append(f'#include "{dh}"')
             for hb in (h_basenames or []):
@@ -529,13 +619,14 @@ class CCodeGenerator:
             buf.append("}")
             buf.append("")
 
-        # structs
-        if hasattr(self.ast, 'structs') and self.ast.structs:
-            for sdef in self.ast.structs:
-                buf.extend(self._gen_struct(sdef))
-            # Generate struct instances (CtlAclQosLookup_t CtlAclQosLookup; etc.)
-            for sdef in self.ast.structs:
-                buf.append(f"{sdef.name}_t {sdef.name};")
+        # structs — only emitted inline for single-file mode
+        if not is_project_file:
+            if hasattr(self.ast, 'structs') and self.ast.structs:
+                for sdef in self.ast.structs:
+                    buf.extend(self._gen_struct(sdef))
+                # Generate struct instances (CtlAclQosLookup_t CtlAclQosLookup; etc.)
+                for sdef in self.ast.structs:
+                    buf.append(f"{sdef.name}_t {sdef.name};")
 
         # ---- collect all 表读取 entry variables across ALL functions/processes ----
         all_global_tables: "dict[str, str]" = {}  #  var_name → entry_type
@@ -555,77 +646,19 @@ class CCodeGenerator:
                 buf.append(f"{entry_type} {vname};")
             buf.append("")
 
-        # ---- collect ALL cross-function shared variables ----
-        # Variables that appear in >1 function must be global (not local)
+        # ---- collect cross-function shared variables ----
+        cross_func_vars = self._compute_cross_func_vars()
 
-        # ── 先构建 declared_names：来自 ast.globals (.h) 和 ast.structs ──
-        declared_names: set[str] = set()
-        # struct instance names
-        if hasattr(self.ast, 'structs') and self.ast.structs:
-            for sdef in self.ast.structs:
-                declared_names.add(sdef.name)
-        # .h global variable names (these have accurate types, must NOT be overridden)
-        if hasattr(self.ast, 'globals') and self.ast.globals:
-            for g in self.ast.globals:
-                declared_names.add(g.name)
-
-        cross_func_vars: set[str] = set()
-        if self.ast.model is not None:
-            func_names: "dict[str, set[str]]" = {}
-            for func in self.ast.model.functions:
-                names: set[str] = set()
-                if func.body is not None:
-                    self._walk_collect_names(func.body, names)
-                # Filter: only user-defined identifiers (not built-in/C keywords)
-                names = {n for n in names if " " not in n and not n.startswith("_")}
-                func_names[func.name] = names
-            # Find names used in >1 function
-            all_names: "dict[str, int]" = {}
-            for names in func_names.values():
-                for n in names:
-                    all_names[n] = all_names.get(n, 0) + 1
-            for n, cnt in all_names.items():
-                if cnt > 1:
-                    cross_func_vars.add(n)
-
-        # Also add well-known shared variables that may not be in symbol table
-        cross_func_vars.update({
-            "piSrcPort", "piPktLength", "piDestPort",
-            "piVlanId", "piPrior", "piOutNoVlan", "piPktTagged",
-            "piIsLoopDetect", "piLoopTtl",
-        })
-
-        # ── 去重：去掉已被 ast.globals / ast.structs 声明的名字 ──
-        cross_func_vars -= declared_names
-
-        # Remove names that are already global table entries, registers, or PacketByte variants
-        cross_func_vars -= set(all_global_tables.keys())
-        cross_func_vars -= {"PacketByte", "PacketByte0", "PacketByte5", "PacketByte6",
-                            "PacketByte11", "PacketByte12", "PacketByte13"}
-        # Remove PacketByte<N> pattern names
-        cross_func_vars = {n for n in cross_func_vars if self._is_packet_byte_index(n) is None}
-        # Remove register/table names (identifiers ending in Ctl, or known register names)
-        _KNOWN_REGISTERS = {
-            "L2AgingCtl", "L2LearnCtl", "LoopDetectCtl", "MirrorCtl",
-            "PriorAssignCtl", "StormCfgCtl", "VlanIdCamCtl",
-        }
-        cross_func_vars -= _KNOWN_REGISTERS
-        # Remove names that match table entry types
-        cross_func_vars = {n for n in cross_func_vars if not n.startswith("Ds") or n in {
-            "DsDestPort", "DsMacFwd", "DsMacLrn", "DsMacAing",
-        }}
-        # Remove register names and aliases
-        cross_func_vars = {n for n in cross_func_vars if not self._is_register_name(n)}
-
-        if cross_func_vars:
+        if not is_project_file and cross_func_vars:
             buf.append("/* Cross-function shared variables (parser → switchX → egress) */")
             for vname in sorted(cross_func_vars):
-                ct = "uint64_t" if _KNOWN_VAR_WIDTHS.get(vname, 0) > 32 else "uint32_t"
+                ct = self._cross_func_var_c_type(vname)
                 buf.append(f"{ct} {vname} = 0;")
             buf.append("")
 
         # ---- generate globals from .h files (ast.globals) ----
-        if hasattr(self.ast, 'globals') and self.ast.globals:
+        # In project mode, globals are in generated_user_globals.c, not inline
+        if not is_project_file and hasattr(self.ast, 'globals') and self.ast.globals:
             declared_globals: set[str] = set()
             for g in self.ast.globals:
                 # Skip PacketByte (already declared extern)
@@ -2364,6 +2397,106 @@ class CCodeGenerator:
                 if idx is not None:
                     return str(idx)
             return self._gen_expr(e)
+        
+        start_idx = _extract_index(expr.start)
+        end_idx = _extract_index(expr.end)
+        return f"_concat_range({start_idx}, {end_idx})"
+
+    # ==================================================================
+    # User types / globals generation (project mode)
+    # ==================================================================
+
+    def generate_user_types_h(self) -> str:
+        """Generate 'generated_user_types.h' content.
+
+        Contains:
+        1. Typedef struct definitions (e.g. CtlAclQosLookup_t, PI_t)
+        2. Extern declarations for struct instances, global variables,
+           and cross-function shared variables.
+        """
+        lines: List[str] = []
+        lines.append("/* Auto-generated user types and extern declarations */")
+        lines.append("#ifndef _GENERATED_USER_TYPES_H_")
+        lines.append("#define _GENERATED_USER_TYPES_H_")
+        lines.append("")
+        lines.append("#include <stdint.h>")
+        lines.append("")
+
+        # -- Struct typedefs --
+        structs = getattr(self.ast, 'structs', None) or []
+        if structs:
+            lines.append("/* Struct type definitions */")
+            for sdef in structs:
+                lines.extend(self._gen_struct(sdef))
+            # Extern instances
+            lines.append("/* Struct instances (extern) */")
+            for sdef in structs:
+                lines.append(f"extern {sdef.name}_t {sdef.name};")
+            lines.append("")
+
+        # -- Global variable extern declarations --
+        globals_list = getattr(self.ast, 'globals', None) or []
+        if globals_list:
+            lines.append("/* Global variable extern declarations */")
+            for g in globals_list:
+                if g.name == "PacketByte":
+                    continue
+                ct = self._type_to_c(g.var_type)
+                lines.append(f"extern {ct} {g.name};")
+            lines.append("")
+
+        # -- Cross-function shared variable extern declarations --
+        cross_vars = self._compute_cross_func_vars()
+        if cross_vars:
+            lines.append("/* Cross-function shared variable extern declarations */")
+            for vname in sorted(cross_vars):
+                ct = self._cross_func_var_c_type(vname)
+                lines.append(f"extern {ct} {vname};")
+            lines.append("")
+
+        lines.append("#endif /* _GENERATED_USER_TYPES_H_ */")
+        return "\n".join(lines) + "\n"
+
+    def generate_user_globals_c(self) -> str:
+        """Generate 'generated_user_globals.c' content.
+
+        Contains actual definitions for struct instances, global variables,
+        and cross-function shared variables.
+        """
+        lines: List[str] = []
+        lines.append("/* Auto-generated user global variable definitions */")
+        lines.append('#include "generated_user_types.h"')
+        lines.append("")
+
+        # -- Struct instances --
+        structs = getattr(self.ast, 'structs', None) or []
+        if structs:
+            lines.append("/* Struct instances */")
+            for sdef in structs:
+                lines.append(f"{sdef.name}_t {sdef.name};")
+            lines.append("")
+
+        # -- Global variable definitions --
+        globals_list = getattr(self.ast, 'globals', None) or []
+        if globals_list:
+            lines.append("/* Global variables */")
+            for g in globals_list:
+                if g.name == "PacketByte":
+                    continue
+                ct = self._type_to_c(g.var_type)
+                lines.append(f"{ct} {g.name} = 0;")
+            lines.append("")
+
+        # -- Cross-function shared variable definitions --
+        cross_vars = self._compute_cross_func_vars()
+        if cross_vars:
+            lines.append("/* Cross-function shared variables */")
+            for vname in sorted(cross_vars):
+                ct = self._cross_func_var_c_type(vname)
+                lines.append(f"{ct} {vname} = 0;")
+            lines.append("")
+
+        return "\n".join(lines) + "\n"
         
         start_idx = _extract_index(expr.start)
         end_idx = _extract_index(expr.end)

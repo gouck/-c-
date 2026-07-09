@@ -194,7 +194,7 @@ macSa	3	31	0	N	N	N	N	Source MAC address	32'h0
 macSaHi	4	15	0	N	N	N	N	Source MAC address	16'h0
 ctag	4	31	16	N	N	N	N	ctag data	16'h0
 aclLabel	5	5	0	N	N	N	N	ACL and QoS label	6'h0
-VlanId	5	17	6	N	N	N	N	The internal VlanId after classification, it is in PacketInfo	12'h0
+vlanId	5	17	6	N	N	N	N	The internal VlanId after classification, it is in PacketInfo	12'h0
 stpState	5	19	18	N	N	N	N	stp state	2'h0
 rsv1	5	20	20	N	N	N	N	rsv1	1'h0
 tableId1	5	23	21	N	N	N	N	Table ID	3'h0

@@ -30,6 +30,7 @@ from compiler.parser.ast_nodes import (
     FunctionDef, ProcessDef, PseudoCModel, TranslationUnit,
 )
 from compiler.semantic.symbol_table import Symbol, SymbolTable
+from compiler.utils.diagnostics import Diagnostic, diag_error
 
 
 # ======================================================================
@@ -67,11 +68,20 @@ class TypeChecker:
     def __init__(self, symbol_table: SymbolTable,
                  syntax_features: Optional[Dict[str, bool]] = None) -> None:
         self.symtab: SymbolTable = symbol_table
-        self.errors: List[str] = []
+        self.errors: List[str] = []       # soft errors（统计但不拦截）
+        self.hard_errors: List[Diagnostic] = []  # hard errors（必须拦截）
         self.warnings: List[str] = []
         self.syntax_features: Dict[str, bool] = syntax_features or {}
         # per-function / per-process local scope
         self._local_scope: Optional[SymbolTable] = None
+
+    @staticmethod
+    def _make_diag(msg: str, node: Any = None, hint: str = "") -> Diagnostic:
+        """Create a Diagnostic with location extracted from an AST node."""
+        f = getattr(node, 'source_file', '') or ''
+        l = getattr(node, 'lineno', 0) or 0
+        c = getattr(node, 'col_offset', 0) or 0
+        return Diagnostic("error", msg, file=f, line=l, column=c, hint=hint)
 
     # ==================================================================
     # Top-level entry
@@ -188,8 +198,10 @@ class TypeChecker:
                 # Strict mode: LHS width must equal RHS width exactly
                 if isinstance(stmt.lhs, BitSliceExpr) and isinstance(stmt.rhs, ConcatExpr):
                     if rhs_w != lhs_w:
-                        self.errors.append(
-                            f"bit concat width mismatch: lhs width={lhs_w}, rhs width={rhs_w}"
+                        self.hard_errors.append(
+                            self._make_diag(
+                                f"bit concat width mismatch: lhs width={lhs_w}, rhs width={rhs_w}",
+                                stmt)
                         )
                         return
                 elif isinstance(stmt.rhs, DesignatedInitExpr):
@@ -202,9 +214,11 @@ class TypeChecker:
                             f"bit concat width mismatch: lhs width={lhs_w}, rhs width={rhs_w}"
                         )
                 elif rhs_w > lhs_w:
-                    self.errors.append(
-                        f"Assignment RHS width ({rhs_w}) exceeds LHS width ({lhs_w}); "
-                        f"high bits will be truncated."
+                    self.hard_errors.append(
+                        self._make_diag(
+                            f"Assignment RHS width ({rhs_w}) exceeds LHS width ({lhs_w}); "
+                            f"high bits will be truncated.",
+                            stmt)
                     )
             else:
                 # Legacy/compat mode: warn on overflow only
@@ -285,6 +299,36 @@ class TypeChecker:
         if stmt.init is not None:
             self.infer_type(stmt.init)
 
+        # ── Width check for bit-slice var decl with concat RHS ──
+        bit_concat_enabled = self.syntax_features.get("bit_concat", False)
+        if bit_concat_enabled and stmt.hi_bit is not None and stmt.lo_bit is not None:
+            if isinstance(stmt.init, ConcatExpr):
+                lhs_w = stmt.hi_bit - stmt.lo_bit + 1
+                # 仅当所有子表达式宽度可确定（非RangeExpr、非未知标识符）时才检查
+                total_w = 0
+                all_known = True
+                for p in stmt.init.parts:
+                    if isinstance(p, RangeExpr):
+                        all_known = False
+                        break
+                    pt = self.infer_type(p)
+                    pw = self._type_width(pt)
+                    if pw is not None and pw > 0:
+                        total_w += pw
+                    elif isinstance(p, IntLiteral):
+                        total_w += self._min_bits_for_value(p.value)
+                    elif isinstance(p, (HexLiteral, BinLiteral)):
+                        total_w += p.width if p.width > 0 else 1
+                    else:
+                        all_known = False
+                        break
+                if all_known and total_w > 0 and total_w != lhs_w:
+                    self.hard_errors.append(
+                        self._make_diag(
+                            f"bit concat width mismatch: lhs width={lhs_w}, rhs width={total_w}",
+                            stmt)
+                    )
+
     # ------------------------------------------------------------------
     # Table read / write
     # ------------------------------------------------------------------
@@ -340,6 +384,15 @@ class TypeChecker:
         # ---- HexLiteral ----
         if isinstance(expr, HexLiteral):
             w = expr.width or expr.value.bit_length() or 1
+            if expr.width > 0:
+                max_val = (1 << expr.width) - 1
+                if expr.value > max_val:
+                    self.hard_errors.append(
+                        self._make_diag(
+                            f"Verilog literal overflow: {expr.width}'h{expr.value:X} "
+                            f"does not fit in {expr.width} bits (max=0x{max_val:X})",
+                            expr)
+                    )
             return BitVectorType(width=w)
 
         # ---- BinLiteral ----
@@ -348,9 +401,21 @@ class TypeChecker:
             if expr.width > 0:
                 max_val = (1 << expr.width) - 1
                 if expr.value > max_val:
-                    self.errors.append(
-                        f"Verilog literal overflow: {expr.width}'d{expr.value} "
-                        f"does not fit in {expr.width} bits (max={max_val})"
+                    radix = getattr(expr, 'radix', 'd')
+                    if radix == 'h':
+                        val_str = f"{expr.width}'h{expr.value:X}"
+                        max_str = f"0x{max_val:X}"
+                    elif radix == 'b':
+                        val_str = f"{expr.width}'b{expr.value:b}"
+                        max_str = f"0b{max_val:b}"
+                    else:
+                        val_str = f"{expr.width}'d{expr.value}"
+                        max_str = str(max_val)
+                    self.hard_errors.append(
+                        self._make_diag(
+                            f"Verilog literal overflow: {val_str} "
+                            f"does not fit in {expr.width} bits (max={max_str})",
+                            expr)
                     )
             return BitVectorType(width=expr.width)
 
