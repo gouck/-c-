@@ -278,6 +278,9 @@ class TableReadStmt:
     table_name: str       #  表名 (如 "DsMac")
     index: Expr           #  索引表达式 (如 giHashIdx)
     target_var: str       #  赋值目标变量名，伪C语法左侧的变量名
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -286,6 +289,10 @@ class TableWriteStmt:
     table_name: str
     index: Expr
     value: Expr
+    raw_text: str = ""  # original source text for comment output
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass

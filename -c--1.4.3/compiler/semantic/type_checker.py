@@ -74,6 +74,9 @@ class TypeChecker:
         self.syntax_features: Dict[str, bool] = syntax_features or {}
         # per-function / per-process local scope
         self._local_scope: Optional[SymbolTable] = None
+        # reg_map field index: name → set of field names
+        self._reg_map_fields: Dict[str, set] = {}
+        self._reg_map_names: set = set()  # all known register/table names
 
     @staticmethod
     def _make_diag(msg: str, node: Any = None, hint: str = "") -> Diagnostic:
@@ -89,11 +92,117 @@ class TypeChecker:
 
     def check(self, ast: TranslationUnit) -> None:
         """Walk every function and process body in the AST."""
+        # Build reg_map field index
+        self._build_reg_map_index(ast.reg_map)
         if ast.model is not None:
             for func in ast.model.functions:
                 self._check_function(func)
             for proc in ast.model.processes:
                 self._check_process(proc)
+
+    # ==================================================================
+    # RegMap field index
+    # ==================================================================
+
+    def _build_reg_map_index(self, reg_map) -> None:
+        """Build an index from register/table names to their field names."""
+        self._reg_map_fields = {}
+        self._reg_map_names = set()
+        if reg_map is None:
+            return
+        # Known composite / alias field base names (from c_codegen.py _COMPOSITE_FIELDS, _FIELD_ALIASES)
+        _KNOWN_COMPOSITE_BASES: Dict[str, set] = {
+            "DsMacKey": {"fid", "macAddr"},
+            "DsMacAging": {"aging"},
+            "VlanIdCamCtl": {"vlanId"},
+            "PriorAssignCtl": {"ip0Addr", "ip0Mask", "ip1Addr", "ip1Mask"},
+            "LoopDetectCtl": {"loopMac"},
+        }
+        # Well-known DSL variables handled by codegen (not in reg_map)
+        _KNOWN_DSL_VARS = {
+            "DsMacLrn", "DsMacFwd", "DsMacAing", "DsDestPort",
+        }
+        # Alias variable → source table name mapping
+        _ALIAS_TO_TABLE: Dict[str, str] = {
+            "DsMacLrn": "DsMac", "DsMacFwd": "DsMac", "DsMacAing": "DsMacAging",
+            "DsDestPort": "DsPort",
+        }
+        for t in reg_map.mem_tables:
+            names = {t.name}
+            if t.full_name and t.full_name != t.name:
+                names.add(t.full_name)
+            for n in names:
+                self._reg_map_names.add(n)
+                fields = self._reg_map_fields.setdefault(n, set())
+                for f in t.fields:
+                    fields.add(f.name)
+                if n in _KNOWN_COMPOSITE_BASES:
+                    fields.update(_KNOWN_COMPOSITE_BASES[n])
+        for r in reg_map.registers:
+            names = {r.name}
+            if r.full_name and r.full_name != r.name:
+                names.add(r.full_name)
+            for n in names:
+                self._reg_map_names.add(n)
+                fields = self._reg_map_fields.setdefault(n, set())
+                for f in r.fields:
+                    fields.add(f.name)
+                if n in _KNOWN_COMPOSITE_BASES:
+                    fields.update(_KNOWN_COMPOSITE_BASES[n])
+        # Add known DSL variables (already handled by codegen)
+        for v in _KNOWN_DSL_VARS:
+            if v not in self._reg_map_names:
+                self._reg_map_names.add(v)
+                self._reg_map_fields.setdefault(v, set())
+            names = {r.name}
+            if r.full_name and r.full_name != r.name:
+                names.add(r.full_name)
+            for n in names:
+                self._reg_map_names.add(n)
+                fields = self._reg_map_fields.setdefault(n, set())
+                for f in r.fields:
+                    fields.add(f.name)
+                # Add known composite field bases
+                if n in _KNOWN_COMPOSITE_BASES:
+                    fields.update(_KNOWN_COMPOSITE_BASES[n])
+
+    def _get_reg_map_fields(self, name: str) -> Optional[set]:
+        """Return the set of field names for a register/table, or None if unknown."""
+        _ALIAS_TO_TABLE = {
+            "DsMacLrn": "DsMac", "DsMacFwd": "DsMac", "DsMacAing": "DsMacAging",
+            "DsDestPort": "DsPort",
+        }
+        # Resolve known aliases first
+        if name in _ALIAS_TO_TABLE:
+            src = _ALIAS_TO_TABLE[name]
+            if src in self._reg_map_fields and self._reg_map_fields[src]:
+                return self._reg_map_fields[src]
+        # Try exact match
+        if name in self._reg_map_fields and self._reg_map_fields[name]:
+            return self._reg_map_fields[name]
+        # Try with Ds prefix / without Ds prefix
+        if "Ds" + name in self._reg_map_fields:
+            return self._reg_map_fields["Ds" + name]
+        if name.startswith("Ds") and name[2:] in self._reg_map_fields:
+            return self._reg_map_fields[name[2:]]
+        # Return empty set for known names (avoid None → skips check)
+        if name in self._reg_map_fields or name in _ALIAS_TO_TABLE:
+            return set()
+        return None
+
+    def _is_reg_map_name(self, name: str) -> bool:
+        """Check if a name refers to a register or table in the reg map."""
+        if name in self._reg_map_names:
+            return True
+        # Known aliases
+        if name in {"DsMacLrn", "DsMacFwd", "DsMacAing", "DsDestPort"}:
+            return True
+        # Try prefix/suffix variations
+        if "Ds" + name in self._reg_map_names:
+            return True
+        if name.startswith("Ds") and name[2:] in self._reg_map_names:
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Function / Process
@@ -335,18 +444,16 @@ class TypeChecker:
 
     def _check_table_read(self, stmt: TableReadStmt) -> None:
         """Verify the table exists and the index expression is valid."""
-        sym = self._lookup(stmt.table_name)
-        if sym is None or sym.kind != "table":
-            self.errors.append(
-                f"Table '{stmt.table_name}' not found for table read."
+        if not self._is_reg_map_name(stmt.table_name):
+            self.hard_errors.append(
+                self._make_diag(f"寄存器/表不存在：{stmt.table_name}", stmt)
             )
         self.infer_type(stmt.index)
 
     def _check_table_write(self, stmt: TableWriteStmt) -> None:
-        sym = self._lookup(stmt.table_name)
-        if sym is None or sym.kind != "table":
-            self.errors.append(
-                f"Table '{stmt.table_name}' not found for table write."
+        if not self._is_reg_map_name(stmt.table_name):
+            self.hard_errors.append(
+                self._make_diag(f"寄存器/表不存在：{stmt.table_name}", stmt)
             )
         self.infer_type(stmt.index)
         self.infer_type(stmt.value)
@@ -364,6 +471,18 @@ class TypeChecker:
         """
         # ---- IdentifierExpr ----
         if isinstance(expr, IdentifierExpr):
+            # Check if this looks like a register/table name but isn't known
+            name = expr.name
+            if (name.startswith("Ds") or name.endswith("Ctl")) and not self._is_reg_map_name(name):
+                # Known .h struct instances — skip (PI, CtlAclQosLookup, ParserResult)
+                _known_h_names = {"PI", "CtlAclQosLookup", "ParserResult",
+                                  "PacketByte", "PacketByte0", "PacketByte5", "PacketByte6",
+                                  "PacketByte11", "PacketByte12", "PacketByte13"}
+                if name not in _known_h_names:
+                    self.hard_errors.append(
+                        self._make_diag(f"寄存器/表不存在：{name}", expr)
+                    )
+                    return None
             sym = self._lookup(expr.name)
             if sym is None:
                 self.errors.append(f"Undefined identifier '{expr.name}'.")
@@ -462,6 +581,22 @@ class TypeChecker:
         if isinstance(expr, FieldAccessExpr):
             if isinstance(expr.base, IdentifierExpr):
                 parent = expr.base.name
+                # Check reg_map fields first (hard error for non-existent fields)
+                reg_fields = self._get_reg_map_fields(parent)
+                if reg_fields is not None:
+                    if expr.field not in reg_fields:
+                        # Skip codegen aliases like __static, __reserved, etc.
+                        if not expr.field.startswith("__"):
+                            self.hard_errors.append(
+                                self._make_diag(
+                                    f"字段不存在：{parent}.{expr.field}", expr)
+                            )
+                    return None
+                # If parent looks like a register/table name but ISN'T in reg_map, flag it
+                if (parent.startswith("Ds") or parent.endswith("Ctl")) and not self._is_reg_map_name(parent):
+                    # Only flag if it's not a known struct/global from .h
+                    pass  # Skip — could be a user struct, let the normal check handle it
+
                 fsym = self.symtab.lookup_field(parent, expr.field)
                 if fsym is None and self._local_scope is not None:
                     fsym = self._local_scope.lookup_field(parent, expr.field)
@@ -471,9 +606,11 @@ class TypeChecker:
                     if fsym.bit_width is not None:
                         hi, lo = fsym.bit_width
                         return BitVectorType(width=hi - lo + 1)
-                self.errors.append(
-                    f"Field '{expr.field}' not found in '{parent}'."
-                )
+                # Only soft-error if the parent is NOT a reg_map name (already checked above)
+                if reg_fields is None:
+                    self.errors.append(
+                        f"Field '{expr.field}' not found in '{parent}'."
+                    )
             return None
 
         # ---- BitSliceExpr ----

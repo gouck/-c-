@@ -865,7 +865,6 @@ class CompilerPipeline:
         proto_lines.append("     (idx) == 2 ? (parent).field##2 : \\")
         proto_lines.append("     (parent).field##3)")
         proto_lines.append("")
-        proto_lines.append("static inline uint32_t hash1(uint32_t v) { return v % 512; }")
         proto_lines.append('#define Max(a, b) ((a) > (b) ? (a) : (b))')
         proto_lines.append('#define Max3(a, b, c) Max(Max(a, b), c)')
         proto_lines.append("")
@@ -889,6 +888,16 @@ class CompilerPipeline:
                                  syntax_features=self.syntax_features,
                                  drv_header=drv_headers[0],
                                  drv_headers=drv_headers)
+
+        # ── Append external function extern declarations to prototypes ──
+        ext_funcs = codegen._collect_external_functions()
+        if ext_funcs:
+            ext_lines = codegen._gen_extern_decls(ext_funcs)
+            if ext_lines:
+                # Insert before the closing #endif
+                proto_parts = generated_prototypes.rsplit("#endif", 1)
+                if len(proto_parts) == 2:
+                    generated_prototypes = proto_parts[0] + "\n".join(ext_lines) + "\n#endif" + proto_parts[1]
 
         # ================================================================
         #  MODE 1: single file  OR  merge-only

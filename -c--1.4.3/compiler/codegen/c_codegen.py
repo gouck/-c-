@@ -398,17 +398,138 @@ class CCodeGenerator:
             scan_stmt(proc)
 
     def _emit_shared_macros(self, buf: List[str]) -> None:
-        """Emit FIELD_INDEX_GET, hash1, Max, Max3 shared macros."""
+        """Emit FIELD_INDEX_GET, Max, Max3 shared macros (hash1 is extern, not inline)."""
         buf.append("#define FIELD_INDEX_GET(parent, field, idx) \\")
         buf.append("    ((idx) == 0 ? (parent).field##0 : \\")
         buf.append("     (idx) == 1 ? (parent).field##1 : \\")
         buf.append("     (idx) == 2 ? (parent).field##2 : \\")
         buf.append("     (parent).field##3)")
         buf.append("")
-        buf.append("static inline uint32_t hash1(uint32_t v) { return v % 512; }")
         buf.append('#define Max(a, b) ((a) > (b) ? (a) : (b))')
         buf.append('#define Max3(a, b, c) Max(Max(a, b), c)')
         buf.append("")
+
+    # ==================================================================
+    # External function collection (hash1, crc32, etc.)
+    # ==================================================================
+
+    # Built-in macros/inlines that should NOT be treated as external functions
+    _BUILTIN_FUNCTIONS = {"Max", "Max3", "FIELD_INDEX_GET", "BITFIELD_GET", "BITFIELD_SET"}
+
+    def _collect_external_functions(self) -> "dict[str, int]":
+        """Walk the AST and find function calls to external (non-user-defined) functions.
+
+        Returns a dict {function_name: max_arg_count}.
+        These functions need extern declarations, not inline bodies.
+        """
+        ext_funcs: "dict[str, int]" = {}
+        if self.ast.model is None:
+            return ext_funcs
+
+        # Build set of user-defined function/process names
+        user_funcs: set[str] = set()
+        for f in self.ast.model.functions:
+            user_funcs.add(f.name)
+        for p in self.ast.model.processes:
+            user_funcs.add(p.name)
+
+        def walk_expr(expr) -> None:
+            if expr is None:
+                return
+            if isinstance(expr, FunctionCallExpr):
+                name = expr.name
+                if name not in user_funcs and name not in self._BUILTIN_FUNCTIONS:
+                    n_args = len(expr.args) if expr.args else 0
+                    if name not in ext_funcs or n_args > ext_funcs[name]:
+                        ext_funcs[name] = n_args
+            # Recurse into compound expressions
+            if isinstance(expr, BinaryOpExpr):
+                walk_expr(expr.left)
+                walk_expr(expr.right)
+            elif isinstance(expr, UnaryOpExpr):
+                walk_expr(expr.operand)
+            elif isinstance(expr, ConcatExpr):
+                for p in expr.parts:
+                    walk_expr(p)
+            elif isinstance(expr, MaxMinExpr):
+                for a in expr.args:
+                    walk_expr(a)
+
+        def walk_stmt(stmt) -> None:
+            if stmt is None:
+                return
+            if isinstance(stmt, AssignStmt):
+                walk_expr(stmt.lhs)
+                walk_expr(stmt.rhs)
+            elif isinstance(stmt, CompoundAssignStmt):
+                walk_expr(stmt.lhs)
+                walk_expr(stmt.rhs)
+            elif isinstance(stmt, ExprStmt):
+                walk_expr(stmt.expr)
+            elif isinstance(stmt, VarDeclStmt):
+                if stmt.init:
+                    walk_expr(stmt.init)
+            elif isinstance(stmt, IfStmt):
+                walk_expr(stmt.cond)
+                walk_stmt(stmt.then_stmt)
+                if stmt.else_stmt:
+                    walk_stmt(stmt.else_stmt)
+            elif isinstance(stmt, WhileStmt):
+                walk_expr(stmt.cond)
+                walk_stmt(stmt.body)
+            elif isinstance(stmt, ForStmt):
+                if stmt.init:
+                    walk_stmt(stmt.init)
+                if stmt.cond:
+                    walk_expr(stmt.cond)
+                if stmt.incr:
+                    walk_stmt(stmt.incr)
+                if stmt.body:
+                    walk_stmt(stmt.body)
+            elif isinstance(stmt, SwitchStmt):
+                walk_expr(stmt.expr)
+                for cs in stmt.cases:
+                    if cs.value:
+                        walk_expr(cs.value)
+                    if cs.stmt:
+                        walk_stmt(cs.stmt)
+            elif isinstance(stmt, CompoundStmt):
+                for s in stmt.stmts:
+                    walk_stmt(s)
+            elif isinstance(stmt, ReturnStmt):
+                if stmt.expr:
+                    walk_expr(stmt.expr)
+            elif isinstance(stmt, DelayStmt):
+                walk_expr(stmt.cycles)
+            elif isinstance(stmt, TableReadStmt):
+                walk_expr(stmt.index)
+            elif isinstance(stmt, TableWriteStmt):
+                walk_expr(stmt.index)
+                walk_expr(stmt.value)
+            elif isinstance(stmt, (ReplaceStmt, InsertStmt, RemoveStmt)):
+                pass  # HW primitives — skip
+
+        for f in self.ast.model.functions:
+            if f.body:
+                walk_stmt(f.body)
+        for p in self.ast.model.processes:
+            if p.body:
+                walk_stmt(p.body)
+
+        return ext_funcs
+
+    def _gen_extern_decls(self, ext_funcs: "dict[str, int]") -> List[str]:
+        """Generate extern declarations for external functions."""
+        lines: List[str] = []
+        if not ext_funcs:
+            return lines
+        lines.append("/* External function declarations */")
+        for fname in sorted(ext_funcs.keys()):
+            n_args = ext_funcs[fname]
+            args = ", ".join(f"uint32_t arg{i}" for i in range(n_args)) if n_args > 0 else "void"
+            lines.append(f"extern uint32_t {fname}({args});")
+        lines.append("")
+        return lines
 
     # ==================================================================
     # Cross-function shared variable detection & typing
@@ -618,6 +739,11 @@ class CCodeGenerator:
             buf.append("    return result;")
             buf.append("}")
             buf.append("")
+
+        # External function declarations (hash1 etc.) — both modes
+        ext_funcs = self._collect_external_functions()
+        if ext_funcs:
+            buf.extend(self._gen_extern_decls(ext_funcs))
 
         # structs — only emitted inline for single-file mode
         if not is_project_file:
@@ -1690,21 +1816,15 @@ class CCodeGenerator:
         )
 
     def _gen_table_write(self, stmt: TableWriteStmt) -> str:
-        """update Table using value at index."""
-        val = self._gen_expr(stmt.value)
+        """update Table using value at index — emit as comment (hardware operation)."""
+        # Use raw_text if available, else reconstruct from AST
+        if stmt.raw_text:
+            return f"/* {stmt.raw_text} */"
+        # Reconstruct approximate original
         actual_table = _TABLE_ALIASES.get(stmt.table_name, stmt.table_name)
-        sym = self.symtab.lookup(actual_table)
-        if sym is None or sym.kind != "table":
-            for suffix in ("Lrn", "Fwd", "Dest"):
-                if actual_table.endswith(suffix):
-                    candidate = actual_table[:-len(suffix)]
-                    if self.symtab.lookup(candidate):
-                        actual_table = candidate
-                        break
-        idx = self._gen_table_index(actual_table, stmt.index)
-        return (
-            f"memcpy(&{actual_table}_mem[{idx}], &{val}, sizeof({actual_table}_entry_t));"
-        )
+        idx_str = self._gen_expr(stmt.index)
+        val_str = self._gen_expr(stmt.value)
+        return f"/* update {actual_table} using {val_str} at {idx_str}; */"
 
     def _gen_table_index(self, table_name: str, index_expr: Expr) -> str:
         """Generate a C expression for a table memory index.

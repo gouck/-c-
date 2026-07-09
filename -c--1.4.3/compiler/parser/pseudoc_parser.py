@@ -671,11 +671,14 @@ class PseudoCParser:
             table_name=table_name_tok.value,
             index=index,
             target_var=target_var,
+            lineno=table_name_tok.line, col_offset=table_name_tok.column,
+            source_file=self.source_file,
         )
 
     def _parse_table_write(self) -> Stmt:
         """update TableName using value at addr ;"""
-        self._expect(TokenType.UPDATE)
+        start_pos = self.pos
+        update_tok = self._expect(TokenType.UPDATE)
         table_name_tok = self._expect(TokenType.IDENTIFIER)
         self._expect(TokenType.USING)
         value = self.parse_expression()
@@ -683,10 +686,33 @@ class PseudoCParser:
         # address expression (possibly {a}.{b} composite)
         addr = self.parse_expression()
         self._expect(TokenType.SEMICOLON)
+        end_pos = self.pos
+        # Reconstruct raw source text from token values with spaces
+        _NO_LEADING_SPACE = {";", ",", ".", ")", "]", "}"}
+        _ADD_TRAILING_SPACE = {","}
+        raw_parts: List[str] = []
+        for i in range(start_pos, end_pos):
+            t = self.tokens[i]
+            if t.type in (TokenType.NEWLINE,):
+                raw_parts.append(" ")
+                continue
+            val = t.value
+            # Add leading space if needed
+            if raw_parts and val not in _NO_LEADING_SPACE:
+                last = raw_parts[-1]
+                if last not in _NO_LEADING_SPACE and last != " ":
+                    raw_parts.append(" ")
+            raw_parts.append(val)
+            if val in _ADD_TRAILING_SPACE:
+                raw_parts.append(" ")
+        raw_text = "".join(raw_parts).strip()
         return TableWriteStmt(
             table_name=table_name_tok.value,
             index=addr,
             value=value,
+            raw_text=raw_text,
+            lineno=table_name_tok.line, col_offset=table_name_tok.column,
+            source_file=self.source_file,
         )
 
     # ==================================================================

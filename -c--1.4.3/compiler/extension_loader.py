@@ -22,6 +22,11 @@ class ExtensionDef:
     # syntax_feature 专用字段
     feature_name: str = ""   # 语法特性名称（如 "bit_concat"）
     enabled: bool = False    # 是否启用
+    # external_function 专用字段
+    return_type: str = "uint32_t"   # 返回类型
+    param_types: str = "uint32_t"   # 参数类型（逗号分隔或单个重复使用）
+    # comment_statement 专用字段
+    # keyword 已覆盖；c_template 支持 {raw} 占位符
 
 
 def load_extensions(source_dir: str) -> List[ExtensionDef]:
@@ -74,6 +79,30 @@ def get_syntax_features_from_extensions(extensions: List[ExtensionDef]) -> Dict[
     for ext in extensions:
         if ext.ext_type == "syntax_feature" and ext.feature_name:
             result[ext.feature_name] = ext.enabled
+    return result
+
+
+def get_external_functions_from_extensions(extensions: List[ExtensionDef]) -> Dict[str, ExtensionDef]:
+    """从扩展中提取 external_function 类型。
+
+    返回 {function_name: ExtensionDef} 字典。
+    """
+    result: Dict[str, ExtensionDef] = {}
+    for ext in extensions:
+        if ext.ext_type == "external_function" and ext.name:
+            result[ext.name] = ext
+    return result
+
+
+def get_comment_statements_from_extensions(extensions: List[ExtensionDef]) -> Dict[str, ExtensionDef]:
+    """从扩展中提取 comment_statement 类型。
+
+    返回 {keyword: ExtensionDef} 字典。
+    """
+    result: Dict[str, ExtensionDef] = {}
+    for ext in extensions:
+        if ext.ext_type == "comment_statement" and ext.keyword:
+            result[ext.keyword] = ext
     return result
 
 
@@ -135,4 +164,8 @@ def _parse_block(block_text: str, file_stem: str) -> Optional[ExtensionDef]:
         elif key == "启用":
             # 支持 "true"/"false"/"yes"/"no"/"1"/"0"
             ext.enabled = value.lower() in ("true", "yes", "1", "on")
+        elif key == "返回类型":
+            ext.return_type = value
+        elif key == "参数类型":
+            ext.param_types = value
     return ext
