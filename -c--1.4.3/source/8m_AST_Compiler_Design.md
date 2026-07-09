@@ -279,6 +279,122 @@ switch( prMacDa[7:0] ) {
 
 `~` 用于表示 case 值的连续范围匹配，非标准 C 语法。
 
+#### 2.2.9 数字开头字段名
+
+源语言允许结构体字段名以数字开头，与标准 C 不同：
+
+```
+struct PI {
+    uint2  stpState;
+    uint12 vlanId;
+    uint16 ctag;
+    uint48 macSa;
+    uint48 macDa;
+    uint3  cos;
+    uint8  12SubType;
+    uint16 12HdrProtocol;
+}
+```
+
+源伪 C 中访问时也使用源字段名：
+
+```
+tmpSubType = PI.12SubType[7:0];
+tmpProto   = PI.12HdrProtocol[15:0];
+PI.12SubType = 8'h58;
+```
+
+**C 语言不允许数字开头标识符**，因此编译器生成 C 时会自动加 `_` 前缀：
+
+| 源字段名 | 生成 C 标识符 |
+|----------|--------------|
+| `12SubType` | `_12SubType` |
+| `12HdrProtocol` | `_12HdrProtocol` |
+| `3foo` | `_3foo` |
+
+生成的 C 代码示例：
+
+```c
+typedef struct {
+    uint8_t  _12SubType;
+    uint16_t _12HdrProtocol;
+} PI_t;
+
+tmpSubType = BITFIELD_GET(PI._12SubType, 7, 0);
+tmpProto   = BITFIELD_GET(PI._12HdrProtocol, 15, 0);
+PI._12SubType = 0x58;
+```
+
+> **重要**：`_12SubType` 是生成 C 的名字。用户在源伪 C 中应使用 `12SubType`（不带下划线），不要手写 `_12SubType`，除非源设计本身就命名为 `_12SubType`。
+
+#### 2.2.10 推荐写法
+
+源 `.h` / 源伪 C / 寄存器文件应使用**同一个源字段名**。例如如果 `.h` 写 `12SubType`，伪 C 中也应该写 `PI.12SubType`，不要再写旧名 `PI.l2SubType`，否则生成 C 后会找不到字段。
+
+**推荐**：
+```
+struct PI {
+    uint8  12SubType;
+}
+process test() {
+    x = PI.12SubType[7:0];
+}
+```
+
+**不推荐**（字段名不一致）：
+```
+// .h 文件中
+struct PI { uint8 12SubType; }
+
+// .c 文件中
+process test() {
+    x = PI.l2SubType[7:0];   // 错误：header 中没有 l2SubType
+}
+```
+
+### 2.3 .h 头文件规范与合法性检查
+
+#### 2.3.1 .h 文件允许的内容
+
+`.h` 头文件可以包含标准 C 预处理指令和声明：
+
+- `#ifndef` / `#define` / `#endif`（include guard）
+- `#include <...>`
+- `typedef struct { ... } Name;`
+- `struct Name { ... }`
+- `extern` 变量声明
+- 函数声明（`type name(params);`）
+- 注释（`//` 和 `/* */`）
+
+#### 2.3.2 .h 文件禁止的内容
+
+以下 DSL/硬件相关内容**不允许**出现在 `.h` 文件中，编译器会在 Phase 1.1 进行检查（错误带 `文件:行:列`）：
+
+| 禁止内容 | 示例 |
+|---------|------|
+| `process` 定义 | `process badInHeader() { ... }` |
+| 硬件原语 | `Delay(...)`, `send`, `Replace`, `Insert`, `remove`, `Enqueue`, `update` |
+| 寄存器赋值 | `DsPort.aft = 1;` |
+| bit concat 赋值 | `TcamKey[31:0] = { 16'h0, 16'h1 };` |
+| C 函数定义 | `void illegal_func(void) { ... }` |
+| 流程控制语句 | `if (...)`, `while (...)`, `for (...)`, `switch (...)` |
+
+> **注意**：编译器能区分流程控制语句和函数声明。`uint32_t switch(uint32_t x);` 是合法的函数声明，不会被误判。
+
+#### 2.3.3 错误示例
+
+```
+$ python -m compiler.main source/8mSpec_0821.c source/tinyReg.txt \
+    --header source/error_text/bad_header.h
+
+source/error_text/bad_header.h:6:1:
+  error: .h 文件中不允许出现 process 语句
+source/error_text/bad_header.h:7:1:
+  error: .h 文件中不允许出现寄存器赋值 DsPort.aft
+source/error_text/bad_header.h:10:6:
+  error: .h 文件中不允许出现 C 函数定义 illegal_func
+```
+
 ---
 
 ## 3. 编译器整体架构
@@ -1766,6 +1882,51 @@ class SemanticAnalyzer:
             # ... 结构体、过程、函数
 ```
 
+### 6.8 C 关键字冲突检查（Phase 2.5）
+
+编译器在语义分析前会预先检查所有用户定义名是否与 C 语言关键字冲突，避免生成的 C 代码无法编译。
+
+#### 6.8.1 检查范围
+
+| 检查对象 | 示例 | 冲突示例 |
+|---------|------|---------|
+| `process` 名 | `process static()` | `static` 是 C 关键字 |
+| 变量名 | `const = 1;` | `const` 是 C 关键字 |
+| 寄存器/表字段名 | reg 文件中的 `default` 字段 | `default` 是 C 关键字 |
+| header 字段名 | `struct { uint32_t static; }` | `static` 是 C 关键字 |
+| header extern 变量名 | `extern uint32_t for;` | `for` 是 C 关键字 |
+| header 函数名 | `uint32_t switch(uint32_t x);` | `switch` 是 C 关键字 |
+| header 参数名 | `uint32_t f(uint32_t for);` | `for` 是 C 关键字 |
+
+#### 6.8.2 豁免规则
+
+寄存器字段 `static` 会被代码生成器自动添加 `__` 前缀（→ `__static`），因此不会报错。
+
+#### 6.8.3 错误示例
+
+```
+$ python -m compiler.main source/error_text/keyword_error.c \
+    source/error_text/keyword_reg.txt --header source/error_text/keyword_header.h
+
+source/error_text/keyword_error.c:1:9:
+  error: process 名称与 C 关键字冲突：static
+
+source/error_text/keyword_error.c:2:5:
+  error: 变量名与 C 关键字冲突：const
+
+source/error_text/keyword_reg.txt:5:1:
+  error: 寄存器字段名与 C 关键字冲突：default
+
+source/error_text/keyword_header.h:10:17:
+  error: header 变量名与 C 关键字冲突：for
+
+source/error_text/keyword_header.h:12:10:
+  error: header 函数名与 C 关键字冲突：switch
+```
+
+所有错误均带 `文件:行:列` 信息。
+
+
 ---
 
 ## 7. C 代码生成器
@@ -2010,6 +2171,86 @@ uint8_t L2AgingCtl_get_agingEn(void) {
     return (raw >> 1) & 0x1;
 }
 ```
+
+### 7.4 弱语义 / 占位语义日志
+
+对于当前**不生成真实行为模型**的语义，编译器不会静默忽略，而是记录到 `semantic_status.log` 中，方便用户了解哪些语句目前只有"占位"实现。
+
+#### 7.4.1 记录的语义类型
+
+| 类型 | 关键字 | 当前策略 | 日志分类 |
+|------|--------|---------|---------|
+| 外部函数 | `hash1(...)` | 生成 `extern` 声明，不提供函数体 | `external_function` |
+| 注释保留语句 | `update ... using ... at ...` | 生成 `/* update ... */` 注释 | `comment_statement` |
+| 硬件原语 | `Enqueue`, `send`, `Delay`, `Replace`, `Insert`, `remove` | 生成注释，不执行真实行为 | `hardware_primitive` |
+
+#### 7.4.2 日志格式
+
+编译成功后，输出目录会生成 `semantic_status.log`，每条记录包含：
+
+- **原始 DSL 位置**（源文件:行:列）
+- **原始语句**
+- **生成 C 位置**（输出文件:行）
+- **生成代码**
+- **当前状态**说明
+- **用户动作**建议
+
+#### 7.4.3 日志示例
+
+```
+==================================================
+ 8m Compiler 语义状态日志
+==================================================
+时间：2026-07-09 17:31:09
+输出目录：output\build_xxx
+
+--------------------------------------------------
+ 外部函数声明 external_function
+--------------------------------------------------
+[1] hash1
+    原始位置：source\8mSpec_0821.c:309:20
+    原始语句：hash1(...)
+    生成位置：build_xxx\8mSpec_0821.c:34
+    生成代码：extern uint32_t hash1(uint32_t arg0);
+    当前状态：extern 声明；编译器不生成函数体
+    用户动作：如需链接/运行，请在外部 C 文件或库中提供实现
+
+--------------------------------------------------
+ 注释保留语句 comment_statement
+--------------------------------------------------
+[1] update
+    原始位置：source\8mSpec_0821.c:404:11
+    原始语句：update DsMacLrn using newDsMacEntry at { giHashIdx, giLrnSubIdx};
+    生成位置：build_xxx\8mSpec_0821.c:365
+    生成代码：/* update DsMacLrn using newDsMacEntry at { giHashIdx, giLrnSubIdx}; */
+    当前状态：仅保留为注释；不执行真实表写入
+    用户动作：如需行为模型，请手写 C 实现或扩展 compiler/codegen
+
+--------------------------------------------------
+ 硬件/包原语 hardware_primitive
+--------------------------------------------------
+[1] Enqueue
+    原始位置：source\8mSpec_0821.c:538:4
+    原始语句：Enqueue PacketByte with updated header waiting for outgoing
+    生成位置：build_xxx\8mSpec_0821.c:502
+    生成代码：/* Enqueue PacketByte with updated header waiting for outgoing; */
+    当前状态：仅保留为注释；不执行真实入队
+    用户动作：如需运行级仿真，请补充 enqueue_packet 行为模型
+```
+
+#### 7.4.4 各语义当前行为总结
+
+| DSL 语句 | 生成的 C 代码 | 是否有真实行为 |
+|---------|-------------|:---:|
+| `hash1(x)` | `extern uint32_t hash1(uint32_t arg0);` | 否 |
+| `update T using V at {addr}` | `/* update T using V at {addr}; */` | 否 |
+| `Enqueue PacketByte ... ;` | `/* Enqueue PacketByte ... ; */` | 否 |
+| `send ... packet {...};` | `/* send packet { ... }; */` | 否 |
+| `Delay(N);` | `/* Delay( N ); */` | 否 |
+| `Replace X[a] to X[b] using V;` | `/* Replace X[a] to X[b] using V; */` | 否 |
+| `Insert V after X[pos];` | `/* Insert V after X[pos]; */` | 否 |
+| `remove X[a] ... X[b];` | `/* remove X[a] ... X[b]; */` | 否 |
+
 
 ---
 
