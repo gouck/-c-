@@ -268,6 +268,7 @@ class TabLexer:
                     "read_trigger": parts[4].strip(),
                     "write_trigger": parts[5].strip(),
                     "description": parts[6].strip(),
+                    "src_line": lineno,
                 }
                 # 按名称追加到对应的内存表
                 for tbl in result["mem_tables"]:
@@ -318,6 +319,7 @@ class TabLexer:
                     "write_indicate": parts[6].strip(),
                     "write_one_indicate": parts[7].strip(),
                     "description": parts[8].strip(),
+                    "src_line": lineno,
                 }
                 # 第9列（如果存在）为默认值
                 if len(parts) >= 10:

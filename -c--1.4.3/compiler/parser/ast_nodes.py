@@ -94,6 +94,8 @@ class FieldAccessExpr:
     """Struct field access (e.g. hdr.field)."""
     base: "Expr"
     field: str
+    lineno: int = 0
+    col_offset: int = 0
 
 
 @dataclass
@@ -368,6 +370,8 @@ class FieldDecl:
     write_indicate: bool = False          #  (Register) 写指示
     write_one_indicate: bool = False      #  (Register) 写1指示
     default_value: Optional[str] = None   #  (Register) 默认值，如 "4'b0"
+    src_line: int = 0                     #  源文件行号
+    src_file: str = ""                    #  源文件名
 
 
 @dataclass

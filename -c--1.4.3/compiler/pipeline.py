@@ -106,6 +106,56 @@ class CompilerPipeline:
         self.syntax_feature_configs: Dict[str, Dict[str, str]] = {}
 
     # ==================================================================
+    # Error log
+    # ==================================================================
+
+    def _write_error_log(self, phase: str, title: str,
+                         errors: List[str]) -> str:
+        """Write an error log file to output_dir and return the file path."""
+        import os as _os
+        import datetime as _dt
+
+        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        log_name = f"compile_{ts}_error.log"
+        _os.makedirs(self.output_dir, exist_ok=True)
+        log_path = _os.path.join(self.output_dir, log_name)
+
+        lines: List[str] = []
+        lines.append("=" * 50)
+        lines.append(" 8m Compiler 错误日志")
+        lines.append("=" * 50)
+        lines.append(f"时间：{_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append(f"阶段：{phase}")
+        lines.append(f"输出目录：{self.output_dir}")
+        lines.append("")
+        lines.append(f"错误类型：{title}")
+        lines.append("")
+
+        if errors:
+            lines.append("-" * 50)
+            lines.append(" 错误详情")
+            lines.append("-" * 50)
+            for i, err in enumerate(errors, 1):
+                lines.append(f"  [{i}] {err}")
+            lines.append("")
+
+        # Input files
+        if self.reg_paths:
+            lines.append(f"寄存器文件：{', '.join(self.reg_paths)}")
+        if self.c_files:
+            lines.append(f"伪代码文件：{', '.join(self.c_files)}")
+        lines.append("")
+        lines.append("=" * 50)
+        lines.append(" 错误码：1")
+        lines.append("=" * 50)
+
+        content = "\n".join(lines) + "\n"
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        return log_path
+
+    # ==================================================================
     # run
     # ==================================================================
 
@@ -271,21 +321,32 @@ class CompilerPipeline:
             for t in rm.mem_tables:
                 for field in t.fields:
                     if field.name and field.name[0].isupper():
+                        lowered = field.name[0].lower() + field.name[1:]
+                        loc = f"文件 {fname}"
+                        if getattr(field, 'src_line', 0) > 0:
+                            loc += f" 第 {field.src_line} 行"
                         field_errors.append(
-                            f"  · 字段名 '{field.name}'（表 {t.name}，文件 {fname}）"
-                            f" 首字母必须小写，应改为 '{field.name[0].lower()}{field.name[1:]}'"
+                            f"字段名 '{field.name}'（表 {t.name}）首字母必须小写，应改为 '{lowered}'\n"
+                            f"  位置：{loc}"
                         )
             for r in rm.registers:
                 for field in r.fields:
                     if field.name and field.name[0].isupper():
+                        lowered = field.name[0].lower() + field.name[1:]
+                        loc = f"文件 {fname}"
+                        if getattr(field, 'src_line', 0) > 0:
+                            loc += f" 第 {field.src_line} 行"
                         field_errors.append(
-                            f"  · 字段名 '{field.name}'（寄存器 {r.name}，文件 {fname}）"
-                            f" 首字母必须小写，应改为 '{field.name[0].lower()}{field.name[1:]}'"
+                            f"字段名 '{field.name}'（寄存器 {r.name}）首字母必须小写，应改为 '{lowered}'\n"
+                            f"  位置：{loc}"
                         )
         if field_errors:
             detail = "\n".join(field_errors)
             msg = f"ERROR: 寄存器字段命名规范错误（首字母必须小写）：\n{detail}"
             print(msg, flush=True)
+            log_path = self._write_error_log("Phase 2: Parsing",
+                "寄存器字段命名规范错误", field_errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
             raise CompilationError(msg)
 
         if self.verbose and len(self._individual_reg_data) > 1:
@@ -412,12 +473,17 @@ class CompilerPipeline:
                     base_name = fe.obj.name
                 if base_name in whitelist:
                     return  # whitelisted uppercase allowed
-                # Also skip if base is unknown (not a known table/register/struct)
                 lowered = fe.field[0].lower() + fe.field[1:]
-                ctx = f"{base_name}.{fe.field}" if base_name else fe.field
+                # Build location: lineno+col if available, else base.field
+                src_file = self.c_files[0] if self.c_files else (self.spec_path or "")
+                loc = f"{base_name}.{fe.field}" if base_name else fe.field
+                if getattr(fe, 'lineno', 0) > 0:
+                    loc = f"文件 {src_file} 第 {fe.lineno} 行"
+                    if getattr(fe, 'col_offset', 0) > 0:
+                        loc += f" 第 {fe.col_offset} 列"
                 errors.append(
-                    f"  · 字段名 '{fe.field}' 首字母必须小写，应改为 '{lowered}'"
-                    f"（位置：{ctx}）"
+                    f"字段名 '{fe.field}' 首字母必须小写，应改为 '{lowered}'\n"
+                    f"  位置：{loc}"
                 )
 
             if isinstance(stmt, CompoundStmt):
@@ -477,6 +543,9 @@ class CompilerPipeline:
             detail = "\n".join(errors)
             msg = f"ERROR: 伪C代码中字段访问命名规范错误（首字母必须小写）：\n{detail}"
             print(msg, flush=True)
+            log_path = self._write_error_log("Phase 2: Parsing",
+                "伪C字段访问命名规范错误", errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
             raise CompilationError(msg)
 
     # ==================================================================

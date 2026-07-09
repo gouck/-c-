@@ -1130,7 +1130,8 @@ class PseudoCParser:
                 return CompositeFieldExpr(base=base, fields=field_names)
             else:
                 field_tok = self._expect(TokenType.IDENTIFIER)
-                return FieldAccessExpr(base=base, field=field_tok.value)
+                return FieldAccessExpr(base=base, field=field_tok.value,
+                                       lineno=field_tok.line, col_offset=field_tok.column)
 
         if tt == TokenType.LBRACKET:
             self._advance()

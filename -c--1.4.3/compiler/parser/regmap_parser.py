@@ -160,6 +160,8 @@ class RegMapParser:
             write_indicate=write_indicate,
             write_one_indicate=write_one_indicate,
             default_value=default_value,
+            src_line=int(field_dict.get("src_line", 0)),
+            src_file=str(field_dict.get("src_file", "")),
         )
 
     # ------------------------------------------------------------------
