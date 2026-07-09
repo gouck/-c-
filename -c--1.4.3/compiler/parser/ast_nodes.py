@@ -401,6 +401,7 @@ class FieldDecl:
     write_one_indicate: bool = False      #  (Register) 写1指示
     default_value: Optional[str] = None   #  (Register) 默认值，如 "4'b0"
     src_line: int = 0                     #  源文件行号
+    src_col: int = 0                      #  源文件列号（字段名起始列）
     src_file: str = ""                    #  源文件名
 
 
@@ -410,6 +411,9 @@ class GlobalVarDecl:
     name: str
     var_type: Optional[Type] = None
     init: Optional[Expr] = None
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -417,6 +421,9 @@ class StructDef:
     """Struct type definition."""
     name: str
     fields: List[FieldDecl] = field(default_factory=list)
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -433,6 +440,9 @@ class ProcessDef:
     name: str
     params: List[ParamDecl] = field(default_factory=list)
     body: Optional[CompoundStmt] = None
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -442,6 +452,9 @@ class FunctionDef:
     params: List[ParamDecl] = field(default_factory=list)
     return_type: Optional[Type] = None
     body: Optional[CompoundStmt] = None
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -466,6 +479,7 @@ class MemTableDecl:
     description: str
     fields: List[FieldDecl] = field(default_factory=list)
     src_line: int = 0
+    src_col: int = 0
     src_file: str = ""
 
 
@@ -479,6 +493,7 @@ class RegisterDecl:
     description: str
     fields: List[FieldDecl] = field(default_factory=list)
     src_line: int = 0
+    src_col: int = 0
     src_file: str = ""
 
 

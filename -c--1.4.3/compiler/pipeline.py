@@ -14,6 +14,7 @@ Coordinates the six compilation phases:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import glob as _glob
 from datetime import datetime
@@ -110,8 +111,11 @@ class CompilerPipeline:
     # ==================================================================
 
     def _write_error_log(self, phase: str, title: str,
-                         errors: List[str]) -> str:
-        """Write an error log file to output_dir and return the file path."""
+                         errors) -> str:
+        """Write an error log file to output_dir and return the file path.
+
+        errors can be List[str] or List[Diagnostic].
+        """
         import os as _os
         import datetime as _dt
 
@@ -136,7 +140,17 @@ class CompilerPipeline:
             lines.append(" 错误详情")
             lines.append("-" * 50)
             for i, err in enumerate(errors, 1):
-                lines.append(f"  [{i}] {err}")
+                if hasattr(err, 'has_location'):
+                    # Diagnostic object
+                    loc = err.format_location()
+                    if loc:
+                        lines.append(f"  [{i}] {loc}")
+                    lines.append(f"      error: {err.message}")
+                    if err.source_line:
+                        lines.append(f"      源码：{err.source_line}")
+                else:
+                    # Plain string
+                    lines.append(f"  [{i}] {err}")
             lines.append("")
 
         # Input files
@@ -162,9 +176,11 @@ class CompilerPipeline:
     def run(self) -> None:
         """Execute all compilation phases in order."""
         phases = [
+            ("Phase 0: Header check", self._phase1_1_header_check),
             ("Phase 1: Lexing", self._phase1_lex),
             ("Phase 1.5: Extensions", self._phase1_5_extensions),
             ("Phase 2: Parsing", self._phase2_parse),
+            ("Phase 2.5: Name check", self._phase2_5_name_check),
             ("Phase 3: Semantic analysis", self._phase3_semantic),
             ("Phase 4: IR generation", self._phase4_ir),
             ("Phase 5: Optimization", self._phase5_optimize),
@@ -199,7 +215,7 @@ class CompilerPipeline:
         for rp in self.reg_paths:
             with open(rp, "r", encoding="utf-8") as f:
                 reg_text = f.read()
-            lexer = TabLexer(reg_text)
+            lexer = TabLexer(reg_text, source_file=rp)
             try:
                 data = lexer.tokenize()
             except Exception as e:
@@ -230,12 +246,48 @@ class CompilerPipeline:
         for hf in self.h_files:
             with open(hf, "r", encoding="utf-8") as f:
                 text = f.read()
+            # Filter .h files for the pseudo-C lexer: keep only struct
+            # definitions and simple global variable declarations.
+            # Skip #directives, extern/typedef, and function declarations.
+            # The name_validator header scanner reads the original file.
+            filtered_lines: List[str] = []
+            in_struct = 0    # brace depth inside struct
+            in_typedef = 0   # brace depth inside typedef struct { ... } (>0 = inside)
+            for ln in text.split('\n'):
+                stripped = ln.lstrip()
+                was_in_typedef = in_typedef > 0
+                # Track struct brace depth
+                in_struct += stripped.count('{') - stripped.count('}')
+                # Track typedef struct brace depth separately
+                if re.match(r'typedef\s+struct\s*\{', stripped):
+                    in_typedef = 1  # enter typedef struct block
+                    continue
+                if in_typedef > 0:
+                    in_typedef += stripped.count('{') - stripped.count('}')
+                    continue  # skip all lines inside typedef struct block
+                if in_struct <= 0:
+                    in_typedef = 0
+                # Skip preprocessor lines
+                if stripped.startswith('#'):
+                    continue
+                # Skip extern / typedef lines (but not inside struct body)
+                if in_struct <= 0 and re.match(r'(extern|typedef)\s', stripped):
+                    continue
+                # Skip standalone function declarations (;) outside structs
+                if in_struct <= 0 and ';' in stripped and '(' in stripped and ')' in stripped:
+                    continue
+                filtered_lines.append(ln)
+            text = '\n'.join(filtered_lines)
             all_texts.append(f"/* @8m-file: {_os.path.basename(hf)} */\n{text}")
-            # Count lines in this chunk
+            # Count lines in this chunk (marker + filtered content)
             num_lines = text.count('\n') + 2  # +1 for marker, +1 for text final
             fname = _os.path.basename(hf)
             for offset in range(num_lines):
-                self._source_line_map[merged_line_num + offset] = (fname, offset + 1)
+                if offset == 0:
+                    # marker line — no original source line
+                    self._source_line_map[merged_line_num + offset] = (fname, 0)
+                else:
+                    self._source_line_map[merged_line_num + offset] = (fname, offset)
             merged_line_num += num_lines
         for cf in self.c_files:
             with open(cf, "r", encoding="utf-8") as f:
@@ -244,7 +296,10 @@ class CompilerPipeline:
             num_lines = text.count('\n') + 2
             fname = _os.path.basename(cf)
             for offset in range(num_lines):
-                self._source_line_map[merged_line_num + offset] = (fname, offset + 1)
+                if offset == 0:
+                    self._source_line_map[merged_line_num + offset] = (fname, 0)
+                else:
+                    self._source_line_map[merged_line_num + offset] = (fname, offset)
             merged_line_num += num_lines
 
         merged_spec = "\n".join(all_texts)
@@ -256,6 +311,26 @@ class CompilerPipeline:
             print(f"    Spec files: {n_files} files ({len(self.h_files)} .h + {len(self.c_files)} .c)")
             print(f"    Merged tokens: {len(tokens)} ({len(self.spec_tokens)} non-NEWLINE)")
         self.unknown_keywords = getattr(spec_lexer, '_unknown_keywords', {})
+
+    # ==================================================================
+    # Phase 1.1 – Header file validation
+    # ==================================================================
+
+    def _phase1_1_header_check(self) -> None:
+        """Validate .h header files for illegal DSL content."""
+        from compiler.semantic.header_validator import validate_headers
+        if not self.h_files:
+            return
+        errors = validate_headers(self.h_files)
+        if errors:
+            for d in errors:
+                print(d.format_full(), flush=True)
+                print()
+            log_path = self._write_error_log("Phase 1.1: Header Check",
+                "header 文件合法性检查失败", errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
+            msg = f"ERROR: {len(errors)} 个 header 文件检查失败"
+            raise CompilationError(msg)
 
     # ==================================================================
     # Phase 1.5 – Extensions
@@ -705,6 +780,67 @@ class CompilerPipeline:
         return "\n".join(lines)
 
     # ==================================================================
+    # Phase 2.5 – C keyword conflict check
+    # ==================================================================
+
+    def _phase2_5_name_check(self) -> None:
+        """Check user-defined names for C keyword conflicts."""
+        from compiler.semantic.name_validator import validate_c_keyword_conflicts
+        src_file = self.c_files[0] if self.c_files else (self.spec_path or "")
+        errors = validate_c_keyword_conflicts(
+            self.spec_ast, self.reg_map, list(self.h_files), src_file)
+        if errors:
+            # Remap merged-file line numbers back to original source lines
+            self._remap_diagnostics(errors)
+            for d in errors:
+                print(d.format_full(), flush=True)
+                print()
+            log_path = self._write_error_log("Phase 2.5: Name Check",
+                "C 关键字冲突", errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
+            msg = f"ERROR: 发现 {len(errors)} 个 C 关键字冲突"
+            raise CompilationError(msg)
+
+    def _remap_diagnostics(self, diagnostics: List) -> None:
+        """Remap Diagnostic line/file from merged-file coordinates to original
+        source-file coordinates using ``_source_line_map``.
+
+        Only remaps diagnostics originating from the merged pseudo-C spec
+        (i.e., .c files).  Diagnostics from header scanner and reg_map
+        already carry correct original-file coordinates.
+        """
+        import os as _os3
+        if not hasattr(self, '_source_line_map') or not self._source_line_map:
+            return
+        # Build basename -> full_path for .c files only (those go through merge)
+        c_basenames: set = set()
+        c_full_paths: set = set()
+        for fp in self.c_files:
+            c_basenames.add(_os3.path.basename(fp))
+            c_full_paths.add(_os3.path.abspath(fp))
+        for d in diagnostics:
+            merged_line = d.line
+            if merged_line <= 0:
+                continue
+            # Only remap diagnostics whose file is a .c file (merged spec)
+            diag_bn = _os3.path.basename(d.file) if d.file else ""
+            diag_abs = _os3.path.abspath(d.file) if d.file else ""
+            if diag_bn not in c_basenames and diag_abs not in c_full_paths:
+                continue  # reg_map or header scanner — already correct
+            key = merged_line
+            if key in self._source_line_map:
+                mapped_basename, orig_line = self._source_line_map[key]
+                if orig_line > 0:  # 0 means marker line, no mapping
+                    d.line = orig_line
+                    # Resolve basename to full path
+                    basename_to_full: Dict[str, str] = {}
+                    for fp in (self.c_files + self.h_files):
+                        basename_to_full[_os3.path.basename(fp)] = fp
+                    if mapped_basename in basename_to_full:
+                        d.file = basename_to_full[mapped_basename]
+                    # Keep column unchanged (from original token position)
+
+    # ==================================================================
     # Phase 3 – Semantic analysis
     # ==================================================================
 
@@ -725,7 +861,7 @@ class CompilerPipeline:
             msg = f"ERROR: 语义检查发现 {len(checker.hard_errors)} 个严重错误\n{formatted}"
             print(msg, flush=True)
             log_path = self._write_error_log("Phase 3: Semantic", "语义检查严重错误",
-                                              [d.message for d in checker.hard_errors])
+                                              checker.hard_errors)
             print(f"错误日志已生成：{log_path}", flush=True)
             raise CompilationError(msg)
 

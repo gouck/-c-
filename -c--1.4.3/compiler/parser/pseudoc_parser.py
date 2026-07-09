@@ -302,7 +302,8 @@ class PseudoCParser:
             init = self.parse_expression()
 
         self._expect(TokenType.SEMICOLON)
-        return GlobalVarDecl(name=name_tok.value, var_type=var_type, init=init)
+        return GlobalVarDecl(name=name_tok.value, var_type=var_type, init=init,
+                              lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file)
 
     # ==================================================================
     # Type parsing
@@ -350,8 +351,11 @@ class PseudoCParser:
             self._skip_newlines()
 
         self._expect(TokenType.RBRACE)
-        # Note: no semicolon after struct in this DSL
-        return StructDef(name=name_tok.value, fields=fields)
+        # Optional trailing semicolon (standard C style, tolerated)
+        if self._check(TokenType.SEMICOLON):
+            self._advance()
+        return StructDef(name=name_tok.value, fields=fields,
+                         lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file)
 
     # ==================================================================
     # Process
@@ -367,7 +371,8 @@ class PseudoCParser:
         self._skip_newlines()
         if self._check(TokenType.LBRACE):
             body = self._parse_compound_stmt()
-        return ProcessDef(name=name_tok.value, body=body)
+        return ProcessDef(name=name_tok.value, body=body,
+                           lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file)
 
     # ==================================================================
     # Function
@@ -405,6 +410,7 @@ class PseudoCParser:
             params=params,
             return_type=ret_type,
             body=body,
+            lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file,
         )
 
     # ==================================================================

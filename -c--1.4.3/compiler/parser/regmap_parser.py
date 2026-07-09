@@ -161,6 +161,7 @@ class RegMapParser:
             write_one_indicate=write_one_indicate,
             default_value=default_value,
             src_line=int(field_dict.get("src_line", 0)),
+            src_col=int(field_dict.get("src_col", 1)),
             src_file=str(field_dict.get("src_file", "")),
         )
 
@@ -207,6 +208,7 @@ class RegMapParser:
             description=mt_dict["description"],
             fields=fields,
             src_line=int(mt_dict.get("src_line", 0)),
+            src_col=int(mt_dict.get("src_col", 1)),
             src_file=str(mt_dict.get("src_file", "")),
         )
 
@@ -257,5 +259,6 @@ class RegMapParser:
             description=reg_dict["description"],
             fields=fields,
             src_line=int(reg_dict.get("src_line", 0)),
+            src_col=int(reg_dict.get("src_col", 1)),
             src_file=str(reg_dict.get("src_file", "")),
         )

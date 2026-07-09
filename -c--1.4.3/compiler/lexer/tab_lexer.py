@@ -38,14 +38,16 @@ class TabLexer:
         name, offset, hi_bit, lo_bit, plus table/register-specific attributes
     """
 
-    def __init__(self, source_text: str) -> None:
+    def __init__(self, source_text: str, source_file: str = "") -> None:
         """
         用DSL文件的完整源文本初始化词法分析器
 
         Args:
             source_text: tinyReg.txt 文件的完整内容字符串
+            source_file: 源文件路径（用于错误报告中的位置信息）
         """
         self.source_text: str = source_text
+        self.source_file: str = source_file
         self._lines: list[str] = []
         self._pos: int = 0
 
@@ -195,6 +197,9 @@ class TabLexer:
                             "decode_pattern": "",
                             "description": reg_name + " register",
                             "fields": [],
+                            "src_line": lineno,
+                            "src_col": 1,
+                            "src_file": self.source_file,
                         }
                         result["registers"].append(current_register)
                     section = "reg_fields"
@@ -218,6 +223,9 @@ class TabLexer:
                             "decode_pattern": "",
                             "description": reg_name + " register",
                             "fields": [],
+                            "src_line": lineno,
+                            "src_col": 1,
+                            "src_file": self.source_file,
                         }
                         result["registers"].append(current_register)
                     section = "reg_fields"
@@ -247,6 +255,8 @@ class TabLexer:
                     "description": parts[6].strip(),
                     "fields": [],
                     "src_line": lineno,
+                    "src_col": 1,
+                    "src_file": self.source_file,
                 }
                 result["mem_tables"].append(entry)
                 idx += 1
@@ -270,6 +280,8 @@ class TabLexer:
                     "write_trigger": parts[5].strip(),
                     "description": parts[6].strip(),
                     "src_line": lineno,
+                    "src_col": 1,
+                    "src_file": self.source_file,
                 }
                 # 按名称追加到对应的内存表
                 for tbl in result["mem_tables"]:
@@ -296,6 +308,8 @@ class TabLexer:
                     "description": parts[4].strip(),
                     "fields": [],
                     "src_line": lineno,
+                    "src_col": 1,
+                    "src_file": self.source_file,
                 }
                 result["registers"].append(reg)
                 idx += 1
@@ -322,6 +336,8 @@ class TabLexer:
                     "write_one_indicate": parts[7].strip(),
                     "description": parts[8].strip(),
                     "src_line": lineno,
+                    "src_col": 1,
+                    "src_file": self.source_file,
                 }
                 # 第9列（如果存在）为默认值
                 if len(parts) >= 10:

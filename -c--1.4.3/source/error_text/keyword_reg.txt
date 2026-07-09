@@ -1,0 +1,6 @@
+FileName	Prefix	AddrUpper	AddrLower	FlopInput
+keywordReg	KW_	17	2	Y
+
+Fields	Offset	HiBit	LoBit	ReadOnly	ReadIndicate	WriteIndicate	WriteOneIndicate	Description	KeywordCtl
+default	0	0	0	N	N	N	N	default register	1'b0
+case	0	1	1	N	N	N	N	case register	1'b0
