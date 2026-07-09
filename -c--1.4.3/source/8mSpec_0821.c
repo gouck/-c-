@@ -2,7 +2,7 @@
  * @Author: TSN-Compiler 91383@tsn.local
  * @Date: 2026-07-07 09:49:16
  * @LastEditors: TSN-Compiler 91383@tsn.local
- * @LastEditTime: 2026-07-08 15:25:57
+ * @LastEditTime: 2026-07-09 17:52:16
  * @FilePath: \-c--1.4.3\source\8mSpec_0821.c
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
@@ -57,8 +57,8 @@ process bitConcatSyntaxCheck() {
         2'b0,
         tmpkeyPortBmp[7:0],
         PI.cos[2:0],
-        PI.l2SubType[7:0],
-        PI.l2HdrProtocol[15:0],
+        PI.12SubType[7:0],
+        PI.12HdrProtocol[15:0],
         PI.macDa[47:0]
     };
 }

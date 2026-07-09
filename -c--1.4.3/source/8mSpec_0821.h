@@ -17,8 +17,8 @@ struct PI {
     uint48 macSa;
     uint48 macDa;
     uint3  cos;
-    uint8  l2SubType;
-    uint16 l2HdrProtocol;
+    uint8  12SubType;
+    uint16 12HdrProtocol;
 }
 
 uint6 tmpAclLabel;
