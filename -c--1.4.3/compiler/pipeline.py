@@ -34,6 +34,7 @@ from compiler.semantic.symbol_table import SymbolTable, SymbolTableBuilder
 from compiler.semantic.type_checker import analyze
 from compiler.codegen.cpp_reg_driver_gen import CRegDriverGenerator
 from compiler.codegen.c_codegen import CCodeGenerator
+from compiler.utils.diagnostics import Diagnostic, DiagnosticError
 
 
 # ======================================================================
@@ -111,10 +112,12 @@ class CompilerPipeline:
     # ==================================================================
 
     def _write_error_log(self, phase: str, title: str,
-                         errors) -> str:
+                         errors, use_full: bool = False) -> str:
         """Write an error log file to output_dir and return the file path.
 
         errors can be List[str] or List[Diagnostic].
+        If use_full=True, use to_log_entry_full for Diagnostic objects
+        (includes traceback, hint, etc.).
         """
         import os as _os
         import datetime as _dt
@@ -141,15 +144,22 @@ class CompilerPipeline:
             lines.append("-" * 50)
             for i, err in enumerate(errors, 1):
                 if hasattr(err, 'has_location'):
-                    # Diagnostic object
-                    loc = err.format_location()
-                    if loc:
-                        lines.append(f"  [{i}] {loc}")
-                    lines.append(f"      error: {err.message}")
-                    if err.source_line:
-                        lines.append(f"      源码：{err.source_line}")
+                    if use_full and hasattr(err, 'to_log_entry_full'):
+                        lines.append(err.to_log_entry_full(i))
+                    else:
+                        loc = err.format_location()
+                        if loc:
+                            lines.append(f"  [{i}] {loc}")
+                        lines.append(f"      error: {err.message}")
+                        if err.source_line:
+                            lines.append(f"      源码：{err.source_line}")
+                        if err.hint:
+                            lines.append(f"      提示：{err.hint}")
+                        if err.traceback_text:
+                            lines.append(f"      Traceback:")
+                            for tb_line in err.traceback_text.strip().split('\n'):
+                                lines.append(f"        {tb_line}")
                 else:
-                    # Plain string
                     lines.append(f"  [{i}] {err}")
             lines.append("")
 
@@ -175,6 +185,8 @@ class CompilerPipeline:
 
     def run(self) -> None:
         """Execute all compilation phases in order."""
+        import traceback as _tb
+
         phases = [
             ("Phase 0: Header check", self._phase1_1_header_check),
             ("Phase 1: Lexing", self._phase1_lex),
@@ -191,13 +203,47 @@ class CompilerPipeline:
             for name, phase_fn in phases:
                 if self.verbose:
                     print(f"  [{name}] ...")
-                phase_fn()
+                try:
+                    phase_fn()
+                except DiagnosticError as e:
+                    self._handle_diagnostic_error(e, name)
+                    raise CompilationError(str(e.diagnostic.message)) from e
+                except CompilationError:
+                    raise
+                except Exception as e:
+                    self._handle_unknown_exception(e, name)
+                    raise CompilationError(f"编译器内部错误：{e}") from e
         except CompilationError as e:
             print(f"\nCompilation aborted: {e}")
-            raise  # re-raise so CLI/GUI can handle it
+            raise
 
         if hasattr(self, '_output_subdir'):
             print(f"\nOutput directory: {self._output_subdir}")
+
+    def _handle_diagnostic_error(self, e: "DiagnosticError", phase_name: str) -> None:
+        """Log a DiagnosticError and write error log."""
+        d = e.diagnostic
+        d.phase = d.phase or phase_name
+        print(d.format_full(), flush=True)
+        print()
+        log_path = self._write_error_log(phase_name, d.message, [d], use_full=True)
+        print(f"错误日志已生成：{log_path}", flush=True)
+
+    def _handle_unknown_exception(self, e: Exception, phase_name: str) -> None:
+        """Log an unknown internal exception with whatever context we have."""
+        import traceback as _tb
+        diag = Diagnostic(
+            severity="error",
+            phase=phase_name,
+            error_code="E_INTERNAL",
+            message=f"编译器内部错误：{e}",
+            hint="这是未被具体处理的内部异常，请查看 traceback 并提交给维护者。",
+            traceback_text=_tb.format_exc(),
+        )
+        print(diag.format_full(), flush=True)
+        print()
+        log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
+        print(f"错误日志已生成：{log_path}", flush=True)
         print("Compilation pipeline complete.")
 
     # ==================================================================

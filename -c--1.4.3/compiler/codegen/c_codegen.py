@@ -27,6 +27,25 @@ from compiler.parser.ast_nodes import (
 from compiler.semantic.symbol_table import SymbolTable
 from compiler.codegen.cpp_reg_driver_gen import _sanitise_c_name
 from compiler.utils.semantic_status import SemanticStatusRecord
+from compiler.utils.diagnostics import Diagnostic, DiagnosticError, get_source_line
+
+
+# ======================================================================
+# Module-level helpers
+# ======================================================================
+
+def _get_source_line_for_node(node) -> str:
+    """Get the source line text for an AST node."""
+    if node is None:
+        return ""
+    sl = getattr(node, 'source_line', '') or ''
+    if sl:
+        return sl
+    sf = getattr(node, 'source_file', '') or ''
+    ln = getattr(node, 'lineno', 0) or getattr(node, 'line', 0) or 0
+    if sf and ln > 0:
+        return get_source_line(sf, ln)
+    return ""
 
 
 # C keywords that must be prefixed with __ in field access
@@ -153,6 +172,53 @@ class CCodeGenerator:
         # Semantic status records (weak semantics / placeholder semantics)
         self.semantic_status_records: List[SemanticStatusRecord] = []
         self._output_line_counter: int = 1  # current output line number
+        # AST node context stack for error location tracking
+        self._node_stack: list = []
+
+    # ==================================================================
+    # Node context & exception wrapping
+    # ==================================================================
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _node_context(self, node):
+        """Context manager that pushes *node* onto the internal stack
+        so that any unhandled exception can be wrapped with source
+        location information."""
+        if node is not None:
+            self._node_stack.append(node)
+        try:
+            yield
+        except DiagnosticError:
+            raise
+        except Exception as e:
+            current = self._node_stack[-1] if self._node_stack else node
+            raise self._wrap_codegen_exception(e, current) from e
+        finally:
+            if node is not None and self._node_stack:
+                self._node_stack.pop()
+
+    def _wrap_codegen_exception(self, exc: Exception, node) -> "DiagnosticError":
+        """Wrap an arbitrary exception into a DiagnosticError with source location."""
+        import traceback as _tb
+        src_file = getattr(node, 'source_file', '') or ''
+        src_line = getattr(node, 'lineno', 0) or getattr(node, 'line', 0) or 0
+        src_col = getattr(node, 'col_offset', 0) or getattr(node, 'column', 0) or 0
+        src_text = _get_source_line_for_node(node)
+        diag = Diagnostic(
+            severity="error",
+            phase="Phase 6: Code Generation",
+            error_code="E_CODEGEN_INTERNAL",
+            message=f"编译器内部错误：{exc}",
+            file=src_file,
+            line=src_line,
+            column=src_col,
+            source_line=src_text,
+            hint="当前错误发生在代码生成阶段。请检查该语句相关变量是否缺少声明、位宽或类型。",
+            traceback_text=_tb.format_exc(),
+        )
+        return DiagnosticError(diag, original=exc)
 
     def _init_composite_fields(self) -> None:
         """Scan reg_map for Hi/Lo field pairs and multi-part fields, add to _COMPOSITE_FIELDS."""
@@ -1718,6 +1784,11 @@ class CCodeGenerator:
 
     def _gen_statement(self, stmt: Stmt) -> str:
         """Dispatch to specific statement generators."""
+        with self._node_context(stmt):
+            return self._gen_statement_impl(stmt)
+
+    def _gen_statement_impl(self, stmt: Stmt) -> str:
+        """Actual statement dispatch (called within _node_context)."""
         if isinstance(stmt, CompoundStmt):
             return self._gen_compound(stmt)
         if isinstance(stmt, IfStmt):
@@ -2462,6 +2533,11 @@ class CCodeGenerator:
 
     def _gen_expr(self, expr: Expr) -> str:
         """Translate an AST expression to a C expression string."""
+        with self._node_context(expr):
+            return self._gen_expr_impl(expr)
+
+    def _gen_expr_impl(self, expr: Expr) -> str:
+        """Actual expression translation."""
         if isinstance(expr, IdentifierExpr):
             return self._resolve_name(expr.name)
         if isinstance(expr, IntLiteral):
