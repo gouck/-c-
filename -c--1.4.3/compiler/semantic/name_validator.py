@@ -382,6 +382,53 @@ def validate_c_keyword_conflicts(
                     ))
                 seen_members.add(m.name)
 
+        # ── A1c. Check typedef names ──
+        for td in getattr(spec_ast, 'typedefs', []) or []:
+            if td.name in _C_KEYWORDS:
+                errors.append(Diagnostic(
+                    severity="error",
+                    message=f"typedef 名与 C 关键字冲突：{td.name}",
+                    file=getattr(td, 'source_file', '') or source_file,
+                    line=getattr(td, 'lineno', 0),
+                    column=getattr(td, 'col_offset', 0),
+                ))
+            if td.tag and td.tag in _C_KEYWORDS:
+                errors.append(Diagnostic(
+                    severity="error",
+                    message=f"struct/enum tag 与 C 关键字冲突：{td.tag}",
+                    file=getattr(td, 'source_file', '') or source_file,
+                    line=getattr(td, 'lineno', 0),
+                    column=getattr(td, 'col_offset', 0),
+                ))
+            for f in td.fields:
+                if f.name in _C_KEYWORDS:
+                    errors.append(Diagnostic(
+                        severity="error",
+                        message=f"typedef struct 字段名与 C 关键字冲突：{f.name}",
+                        file=getattr(td, 'source_file', '') or source_file,
+                        line=getattr(td, 'lineno', 0),
+                        column=getattr(td, 'col_offset', 0),
+                    ))
+            seen_td_members: set[str] = set()
+            for m in td.members:
+                if m.name in _C_KEYWORDS:
+                    errors.append(Diagnostic(
+                        severity="error",
+                        message=f"typedef enum 成员名与 C 关键字冲突：{m.name}",
+                        file=getattr(m, 'source_file', '') or source_file,
+                        line=getattr(m, 'lineno', 0),
+                        column=getattr(m, 'col_offset', 0),
+                    ))
+                if m.name in seen_td_members:
+                    errors.append(Diagnostic(
+                        severity="error",
+                        message=f"typedef enum 成员重复：{m.name}（typedef {td.name}）",
+                        file=getattr(m, 'source_file', '') or source_file,
+                        line=getattr(m, 'lineno', 0),
+                        column=getattr(m, 'col_offset', 0),
+                    ))
+                seen_td_members.add(m.name)
+
         # ── A2. Walk all process/function bodies for auto-declared variables ──
         for proc in spec_ast.processes:
             _walk_ast_for_variable_names(proc, source_file, errors)

@@ -724,6 +724,25 @@ class CCodeGenerator:
         """
         self._pre_scan_var_widths()
 
+        # Build typedef name set for _type_to_c resolution
+        self._typedef_names: set[str] = set()
+        self._typedef_map: dict[str, str] = {}  # alias_name → C_type
+        all_typedefs = []
+        if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
+            all_typedefs.extend(self.ast.typedefs)
+        if hasattr(self.ast, 'model') and self.ast.model:
+            for td in getattr(self.ast.model, 'typedefs', []) or []:
+                all_typedefs.append(td)
+        for td in all_typedefs:
+            self._typedef_names.add(td.name)
+            if td.kind == "alias":
+                ct = self._map_type_name(td.raw_type)
+                self._typedef_map[td.name] = ct
+            elif td.kind == "struct":
+                self._typedef_map[td.name] = td.name  # struct typedef: name IS the type
+            elif td.kind == "enum":
+                self._typedef_map[td.name] = td.name  # enum typedef: name IS the type
+
         buf: List[str] = []
 
         # Header comment
@@ -794,6 +813,10 @@ class CCodeGenerator:
             if hasattr(self.ast, 'enums') and self.ast.enums:
                 for edef in self.ast.enums:
                     buf.extend(self._gen_enum(edef))
+            # typedefs — only emitted inline for single-file mode
+            if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
+                for td in self.ast.typedefs:
+                    buf.extend(self._gen_typedef(td))
 
         # ---- collect all 表读取 entry variables across ALL functions/processes ----
         all_global_tables: "dict[str, str]" = {}  #  var_name → entry_type
@@ -838,7 +861,11 @@ class CCodeGenerator:
                 if g.name in declared_globals:
                     continue
                 ct = self._type_to_c(g.var_type)
-                buf.append(f"{ct} {g.name} = 0;")
+                # For struct/enum typedef types, skip = 0 (invalid C init for structs)
+                if ct in self._typedef_names:
+                    buf.append(f"{ct} {g.name};")
+                else:
+                    buf.append(f"{ct} {g.name} = 0;")
                 declared_globals.add(g.name)
             if declared_globals:
                 buf.append("")
@@ -895,6 +922,14 @@ class CCodeGenerator:
         if isinstance(t, BoolType):
             return "uint8_t"
         if isinstance(t, StructType):
+            # If the name is a typedef alias, resolve to mapped C type
+            if hasattr(self, '_typedef_map') and t.name in self._typedef_map:
+                mapped = self._typedef_map[t.name]
+                if mapped != t.name:
+                    return mapped  # alias like my_u32 → uint32_t
+            # If the name is a typedef struct/enum name, use it directly
+            if hasattr(self, '_typedef_names') and t.name in self._typedef_names:
+                return t.name
             return f"{t.name}_t"
         return "uint32_t"
 
@@ -953,6 +988,59 @@ class CCodeGenerator:
         if s in _C_KEYWORDS:
             s = '__' + s
         return s
+
+    # ==================================================================
+    # Typedef generation
+    # ==================================================================
+
+    # Mapping from pseudo-C type names to standard C types
+    _TYPE_MAP = {
+        "uint8": "uint8_t", "uint16": "uint16_t", "uint32": "uint32_t",
+        "uint64": "uint64_t", "uint48": "uint64_t",
+        "uint3": "uint8_t", "uint2": "uint8_t", "uint4": "uint8_t",
+        "uint6": "uint8_t", "uint12": "uint16_t",
+        "bool": "uint8_t",
+        "uint8_t": "uint8_t", "uint16_t": "uint16_t",
+        "uint32_t": "uint32_t", "uint64_t": "uint64_t",
+        "int": "int",
+    }
+
+    @classmethod
+    def _map_type_name(cls, raw: str) -> str:
+        """Map a pseudo-C type name to a standard C type name."""
+        return cls._TYPE_MAP.get(raw, raw)
+
+    def _gen_typedef(self, td: "TypedefDecl") -> List[str]:
+        """Generate C typedef from a TypedefDecl AST node."""
+        lines: List[str] = []
+        if td.kind == "alias":
+            ct = self._map_type_name(td.raw_type)
+            lines.append(f"typedef {ct} {td.name};")
+        elif td.kind == "struct":
+            lines.append("typedef struct")
+            lines.append("{")
+            for f in td.fields:
+                ct = self._type_to_c(f.field_type)
+                c_name = _sanitise_c_name(f.name)
+                lines.append(f"    {ct} {c_name};")
+            lines.append(f"}} {td.name};")
+        elif td.kind == "enum":
+            lines.append("typedef enum")
+            lines.append("{")
+            auto_val = 0
+            for m in td.members:
+                c_name = self._sanitize_enum_member(m.name)
+                if m.value is not None:
+                    val_str = self._gen_expr(m.value)
+                    lines.append(f"    {c_name} = {val_str},")
+                    if isinstance(m.value, IntLiteral):
+                        auto_val = m.value.value + 1
+                else:
+                    lines.append(f"    {c_name},")
+                    auto_val += 1
+            lines.append(f"}} {td.name};")
+        lines.append("")
+        return lines
 
     # ==================================================================
     # 函数生成
@@ -2691,13 +2779,24 @@ class CCodeGenerator:
     # ==================================================================
 
     def generate_user_types_h(self) -> str:
-        """Generate 'generated_user_types.h' content.
+        """Generate 'generated_user_types.h' content."""
+        # Populate typedef names so _type_to_c works correctly
+        self._typedef_names = set()
+        self._typedef_map = {}
+        all_typedefs = []
+        if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
+            all_typedefs.extend(self.ast.typedefs)
+        if hasattr(self.ast, 'model') and self.ast.model:
+            for td in getattr(self.ast.model, 'typedefs', []) or []:
+                all_typedefs.append(td)
+        for td in all_typedefs:
+            self._typedef_names.add(td.name)
+            if td.kind == "alias":
+                ct = self._map_type_name(td.raw_type)
+                self._typedef_map[td.name] = ct
+            elif td.kind in ("struct", "enum"):
+                self._typedef_map[td.name] = td.name
 
-        Contains:
-        1. Typedef struct definitions (e.g. CtlAclQosLookup_t, PI_t)
-        2. Extern declarations for struct instances, global variables,
-           and cross-function shared variables.
-        """
         lines: List[str] = []
         lines.append("/* Auto-generated user types and extern declarations */")
         lines.append("#ifndef _GENERATED_USER_TYPES_H_")
@@ -2725,6 +2824,13 @@ class CCodeGenerator:
             for edef in enums:
                 lines.extend(self._gen_enum(edef))
 
+        # -- Typedef definitions --
+        typedefs = getattr(self.ast, 'typedefs', None) or []
+        if typedefs:
+            lines.append("/* Typedef definitions */")
+            for td in typedefs:
+                lines.extend(self._gen_typedef(td))
+
         # -- Global variable extern declarations --
         globals_list = getattr(self.ast, 'globals', None) or []
         if globals_list:
@@ -2749,11 +2855,24 @@ class CCodeGenerator:
         return "\n".join(lines) + "\n"
 
     def generate_user_globals_c(self) -> str:
-        """Generate 'generated_user_globals.c' content.
+        """Generate 'generated_user_globals.c' content."""
+        # Populate typedef names (same as generate_user_types_h)
+        self._typedef_names = set()
+        self._typedef_map = {}
+        all_typedefs = []
+        if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
+            all_typedefs.extend(self.ast.typedefs)
+        if hasattr(self.ast, 'model') and self.ast.model:
+            for td in getattr(self.ast.model, 'typedefs', []) or []:
+                all_typedefs.append(td)
+        for td in all_typedefs:
+            self._typedef_names.add(td.name)
+            if td.kind == "alias":
+                ct = self._map_type_name(td.raw_type)
+                self._typedef_map[td.name] = ct
+            elif td.kind in ("struct", "enum"):
+                self._typedef_map[td.name] = td.name
 
-        Contains actual definitions for struct instances, global variables,
-        and cross-function shared variables.
-        """
         lines: List[str] = []
         lines.append("/* Auto-generated user global variable definitions */")
         lines.append('#include "generated_user_types.h"')
@@ -2775,7 +2894,10 @@ class CCodeGenerator:
                 if g.name == "PacketByte":
                     continue
                 ct = self._type_to_c(g.var_type)
-                lines.append(f"{ct} {g.name} = 0;")
+                if ct in self._typedef_names:
+                    lines.append(f"{ct} {g.name};")
+                else:
+                    lines.append(f"{ct} {g.name} = 0;")
             lines.append("")
 
         # -- Cross-function shared variable definitions --

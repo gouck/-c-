@@ -29,7 +29,7 @@ from compiler.parser.ast_nodes import (
     # top-level
     GlobalVarDecl, StructDef, FieldDecl, ParamDecl,
     ProcessDef, FunctionDef, PseudoCModel,
-    EnumDecl, EnumMember,
+    EnumDecl, EnumMember, TypedefDecl,
 )
 
 
@@ -204,6 +204,7 @@ class PseudoCParser:
         globals: List[GlobalVarDecl] = []
         structs: List[StructDef] = []
         enums: List[EnumDecl] = []
+        typedefs: List[TypedefDecl] = []
 
         while not self._eof():
             self._skip_newlines()
@@ -221,15 +222,26 @@ class PseudoCParser:
                 structs.append(self._parse_struct())
             elif tt == TokenType.ENUM:
                 enums.append(self._parse_enum())
+            elif tt == TokenType.TYPEDEF:
+                typedefs.append(self._parse_typedef())
             elif tt == TokenType.PROCESS:
                 processes.append(self._parse_process())
             elif tt == TokenType.VOID or tt == TokenType.IDENTIFIER:
-                # function (void name / type name) or process-like
-                # peek ahead to distinguish
+                # Could be: function, global var with typedef type, or process
+                if tt == TokenType.IDENTIFIER:
+                    # Peek: if IDENTIFIER IDENTIFIER [;=] → global var with typedef type
+                    pk1 = self._peek_type_at(1)
+                    if pk1 == TokenType.IDENTIFIER:
+                        pk2 = self._peek_type_at(2)
+                        if pk2 in (TokenType.SEMICOLON, TokenType.ASSIGN):
+                            g = self._parse_global_var()
+                            if g is not None:
+                                globals.append(g)
+                            continue
+                # Otherwise try function
                 if self._try_parse_function():
                     functions.append(self._parse_function())
                 else:
-                    # must be a process (process keyword missing? skip)
                     raise ParseError("Unexpected token at top level", self._peek())
             else:
                 raise ParseError(
@@ -252,6 +264,7 @@ class PseudoCParser:
             globals=globals,
             structs=structs,
             enums=enums,
+            typedefs=typedefs,
         )
 
     def _try_parse_function(self) -> bool:
@@ -330,6 +343,19 @@ class PseudoCParser:
             return StructType(name=name)
         return None
 
+    @staticmethod
+    def _type_to_str(t: Optional[Type]) -> str:
+        """Convert a Type AST node back to its source string."""
+        if t is None:
+            return ""
+        if isinstance(t, BitVectorType):
+            return f"uint{t.width}"
+        if isinstance(t, BoolType):
+            return "bool"
+        if isinstance(t, StructType):
+            return t.name
+        return ""
+
     # ==================================================================
     # Struct
     # ==================================================================
@@ -398,7 +424,103 @@ class PseudoCParser:
                         lineno=enum_tok.line, col_offset=enum_tok.column,
                         source_file=self.source_file)
 
-    # ==================================================================
+    def _parse_typedef(self) -> TypedefDecl:
+        """typedef (type | struct | enum) ... name ;
+
+        Forms:
+            typedef <type> <name> ;
+            typedef struct [tag] { fields } <name> ;
+            typedef enum [tag] { members } <name> ;
+        """
+        td_tok = self._expect(TokenType.TYPEDEF)
+
+        # ── typedef struct ──
+        if self._check(TokenType.STRUCT):
+            self._advance()
+            tag = ""
+            if self._check(TokenType.IDENTIFIER):
+                # Peek: if next is '{', it's a tag; if next is IDENTIFIER and then ';', it's a simple alias
+                if self._peek_type_at(1) == TokenType.LBRACE:
+                    tag_tok = self._advance()
+                    tag = tag_tok.value
+            self._expect(TokenType.LBRACE)
+            self._skip_newlines()
+            fields: List[FieldDecl] = []
+            while not self._check(TokenType.RBRACE) and not self._eof():
+                self._skip_newlines()
+                if self._check(TokenType.RBRACE):
+                    break
+                ftype = self._parse_type()
+                fname_tok = self._expect(TokenType.IDENTIFIER)
+                self._expect(TokenType.SEMICOLON)
+                fields.append(FieldDecl(name=fname_tok.value, field_type=ftype))
+                self._skip_newlines()
+            self._expect(TokenType.RBRACE)
+            name_tok = self._expect(TokenType.IDENTIFIER)
+            if self._check(TokenType.SEMICOLON):
+                self._advance()
+            return TypedefDecl(kind="struct", name=name_tok.value, tag=tag,
+                               fields=fields,
+                               lineno=td_tok.line, col_offset=td_tok.column,
+                               source_file=self.source_file)
+
+        # ── typedef enum ──
+        if self._check(TokenType.ENUM):
+            self._advance()
+            tag = ""
+            if self._check(TokenType.IDENTIFIER):
+                if self._peek_type_at(1) == TokenType.LBRACE:
+                    tag_tok = self._advance()
+                    tag = tag_tok.value
+            self._expect(TokenType.LBRACE)
+            self._skip_newlines()
+            members: List[EnumMember] = []
+            while not self._check(TokenType.RBRACE) and not self._eof():
+                self._skip_newlines()
+                if self._check(TokenType.RBRACE):
+                    break
+                mem_tok = self._expect(TokenType.IDENTIFIER)
+                mem_value: Optional[Expr] = None
+                if self._check(TokenType.ASSIGN):
+                    self._advance()
+                    mem_value = self.parse_expression()
+                members.append(EnumMember(
+                    name=mem_tok.value, value=mem_value,
+                    lineno=mem_tok.line, col_offset=mem_tok.column,
+                    source_file=self.source_file,
+                ))
+                if self._check(TokenType.COMMA):
+                    self._advance()
+                self._skip_newlines()
+            self._expect(TokenType.RBRACE)
+            name_tok = self._expect(TokenType.IDENTIFIER)
+            if self._check(TokenType.SEMICOLON):
+                self._advance()
+            return TypedefDecl(kind="enum", name=name_tok.value, tag=tag,
+                               members=members,
+                               lineno=td_tok.line, col_offset=td_tok.column,
+                               source_file=self.source_file)
+
+        # ── typedef <type> <name> ──
+        # Parse type (can be uint32_t, uint32, bool, or a previously-defined typedef name)
+        raw_type = ""
+        target_type: Optional[Type] = None
+        if self._check(TokenType.UINT_TYPE) or self._check(TokenType.BOOL):
+            target_type = self._parse_type()
+            raw_type = self._type_to_str(target_type)
+        elif self._check(TokenType.IDENTIFIER):
+            # Could be a C type like uint32_t, or a previously-defined typedef
+            type_tok = self._advance()
+            raw_type = type_tok.value
+        else:
+            raise ParseError("typedef 缺少类型名", self._peek())
+        name_tok = self._expect(TokenType.IDENTIFIER)
+        if self._check(TokenType.SEMICOLON):
+            self._advance()
+        return TypedefDecl(kind="alias", name=name_tok.value,
+                           target_type=target_type, raw_type=raw_type,
+                           lineno=td_tok.line, col_offset=td_tok.column,
+                           source_file=self.source_file)
     # Process
     # ==================================================================
 

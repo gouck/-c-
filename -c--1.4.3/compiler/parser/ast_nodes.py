@@ -499,6 +499,21 @@ class FunctionDef:
 
 
 @dataclass
+class TypedefDecl:
+    """Typedef declaration (alias, struct, or enum)."""
+    kind: str = "alias"  #  "alias" | "struct" | "enum"
+    name: str = ""                         # typedef 名（别名/类型名）
+    target_type: Optional[Type] = None     # 基础别名: 目标类型
+    raw_type: str = ""                     # 基础别名: 原始类型字符串
+    tag: str = ""                          # struct/enum: tag 名（可选）
+    fields: List[FieldDecl] = field(default_factory=list)   # typedef struct: 字段
+    members: List["EnumMember"] = field(default_factory=list)  # typedef enum: 成员
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
+
+
+@dataclass
 class PseudoCModel:
     """Top-level pseudo-C model declaration."""
     name: str
@@ -507,6 +522,7 @@ class PseudoCModel:
     globals: List[GlobalVarDecl] = field(default_factory=list)
     structs: List[StructDef] = field(default_factory=list)
     enums: List[EnumDecl] = field(default_factory=list)
+    typedefs: List["TypedefDecl"] = field(default_factory=list)
 
 
 @dataclass
@@ -554,6 +570,7 @@ class TranslationUnit:
     globals: List[GlobalVarDecl] = field(default_factory=list)
     structs: List[StructDef] = field(default_factory=list)
     enums: List[EnumDecl] = field(default_factory=list)
+    typedefs: List[TypedefDecl] = field(default_factory=list)
 
 
 @dataclass

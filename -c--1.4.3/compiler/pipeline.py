@@ -246,36 +246,25 @@ class CompilerPipeline:
         for hf in self.h_files:
             with open(hf, "r", encoding="utf-8") as f:
                 text = f.read()
-            # Filter .h files for the pseudo-C lexer: keep only struct
-            # definitions and simple global variable declarations.
-            # Skip #directives, extern/typedef, and function declarations.
+            # Filter .h files for the pseudo-C lexer.
+            # Skip #directives and extern declarations.
+            # KEEP typedef (alias, struct, enum) for parsing.
             # The name_validator header scanner reads the original file.
             filtered_lines: List[str] = []
-            in_struct = 0    # brace depth inside struct
-            in_typedef = 0   # brace depth inside typedef struct { ... } (>0 = inside)
+            in_brace = 0  # brace depth (struct/enum/typedef body)
             for ln in text.split('\n'):
                 stripped = ln.lstrip()
-                was_in_typedef = in_typedef > 0
-                # Track struct brace depth
-                in_struct += stripped.count('{') - stripped.count('}')
-                # Track typedef struct brace depth separately
-                if re.match(r'typedef\s+struct\s*\{', stripped):
-                    in_typedef = 1  # enter typedef struct block
-                    continue
-                if in_typedef > 0:
-                    in_typedef += stripped.count('{') - stripped.count('}')
-                    continue  # skip all lines inside typedef struct block
-                if in_struct <= 0:
-                    in_typedef = 0
+                in_brace += stripped.count('{') - stripped.count('}')
                 # Skip preprocessor lines
                 if stripped.startswith('#'):
                     continue
-                # Skip extern / typedef lines (but not inside struct body)
-                if in_struct <= 0 and re.match(r'(extern|typedef)\s', stripped):
+                # Skip extern declarations
+                if in_brace <= 0 and re.match(r'extern\s', stripped):
                     continue
-                # Skip standalone function declarations (;) outside structs
-                if in_struct <= 0 and ';' in stripped and '(' in stripped and ')' in stripped:
+                # Skip standalone function declarations (;) outside braces
+                if in_brace <= 0 and ';' in stripped and '(' in stripped and ')' in stripped:
                     continue
+                # Keep everything else (struct, enum, typedef, globals)
                 filtered_lines.append(ln)
             text = '\n'.join(filtered_lines)
             all_texts.append(f"/* @8m-file: {_os.path.basename(hf)} */\n{text}")
@@ -544,6 +533,7 @@ class CompilerPipeline:
             globals=self.spec_ast.globals,
             structs=self.spec_ast.structs,
             enums=getattr(self.spec_ast, 'enums', []),
+            typedefs=getattr(self.spec_ast, 'typedefs', []),
         )
 
         # Build ProjectAST with SourceUnits
@@ -557,6 +547,7 @@ class CompilerPipeline:
                     globals=pmodel.globals,
                     structs=pmodel.structs,
                     enums=getattr(pmodel, 'enums', []),
+                    typedefs=getattr(pmodel, 'typedefs', []),
                 )
                 self.source_units.append(SourceUnit(path=fpath, basename=basename, ast=tu))
         if not self.source_units:
@@ -939,7 +930,7 @@ class CompilerPipeline:
                     for attr in (r.name, r.full_name):
                         if attr.startswith('Ds') and len(attr) > 2:
                             known_ids.add(attr[2:])
-            # 加入伪代码 .h 中定义的结构体名、enum 名、enum 成员名和全局变量（实例）名
+            # 加入伪代码 .h 中定义的结构体名、enum 名、enum 成员名、typedef 名和全局变量（实例）名
             if self.spec_ast:
                 for s in self.spec_ast.structs:
                     known_ids.add(s.name)
@@ -948,6 +939,12 @@ class CompilerPipeline:
                 for edef in getattr(self.spec_ast, 'enums', []) or []:
                     known_ids.add(edef.name)
                     for m in edef.members:
+                        known_ids.add(m.name)
+                for td in getattr(self.spec_ast, 'typedefs', []) or []:
+                    known_ids.add(td.name)
+                    if td.tag:
+                        known_ids.add(td.tag)
+                    for m in td.members:
                         known_ids.add(m.name)
             truly_unknown_set -= known_ids
             if truly_unknown_set:
