@@ -1,5 +1,0 @@
-FileName	Prefix	AddrUpper	AddrLower	FlopInput
-dupReg	DUP_	17	2	Y
-
-RegMem	FullName	NumOfEntries	Words	MemAddrBits	DecodeAddress	Description
-DsPort	DspPort	8	1	3	16'b01_1100_0000_0???_??	Duplicate DsPort for test

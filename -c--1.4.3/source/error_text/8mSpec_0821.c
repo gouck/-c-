@@ -2,7 +2,7 @@
  * @Author: TSN-Compiler 91383@tsn.local
  * @Date: 2026-07-07 09:49:16
  * @LastEditors: TSN-Compiler 91383@tsn.local
- * @LastEditTime: 2026-07-10 15:41:39
+ * @LastEditTime: 2026-07-10 16:14:19
  * @FilePath: \-c--1.4.3\source\8mSpec_0821.c
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
@@ -560,3 +560,6 @@ process unsupportedCheck() {
     foo_unknown_statement abc def;
 }
 
+process lexErrorCheck() {
+    @
+}

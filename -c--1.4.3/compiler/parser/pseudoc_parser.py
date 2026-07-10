@@ -713,13 +713,17 @@ class PseudoCParser:
     # ==================================================================
 
     def _capture_unsupported_statement(
-        self, reason: str = "", category: str = "unknown_statement"
+        self, reason: str = "", category: str = "unknown_statement",
+        start_from: str = "",
     ) -> "UnsupportedStmt":
         """Capture the current line(s) as an UnsupportedStmt.
 
         Scans forward from current position to find a statement boundary
         (semicolon, closing brace, or EOF) and captures the raw token text.
         Does NOT consume tokens belonging to the next statement.
+
+        If start_from is provided, it is prepended as the beginning of the
+        captured text (used when the first token was already consumed).
         """
         start_tok = self._peek()
         line_no = start_tok.line if start_tok else 0
@@ -727,10 +731,12 @@ class PseudoCParser:
 
         # Collect raw text from tokens until statement boundary
         text_parts: List[str] = []
+        if start_from:
+            text_parts.append(start_from)
         brace_depth = 0
         paren_depth = 0
         consumed_count = 0
-        max_scan = 200  # safety limit
+        max_scan = 200
 
         for _ in range(max_scan):
             if self._eof():
@@ -743,13 +749,13 @@ class PseudoCParser:
             elif tok.type == TokenType.RBRACE:
                 brace_depth -= 1
                 if brace_depth < 0:
-                    break  # closing brace belongs to outer block
+                    break
             elif tok.type == TokenType.LPAREN:
                 paren_depth += 1
             elif tok.type == TokenType.RPAREN:
                 paren_depth -= 1
                 if paren_depth < 0:
-                    paren_depth = 0  # clamp
+                    paren_depth = 0
 
             # Statement boundary
             if tok.type == TokenType.SEMICOLON and brace_depth <= 0 and paren_depth <= 0:
@@ -762,13 +768,17 @@ class PseudoCParser:
             elif tok.type in (TokenType.EOF,):
                 break
 
-            # Capture this token
-            text_parts.append(tok.value)
+            # Capture this token — add space before identifiers/keywords/literals
+            val = tok.value
+            if text_parts and val not in (';', ',', ')', ']', '}'):
+                last = text_parts[-1]
+                if last not in ('(', '[', '{', '.', ''):
+                    text_parts.append(' ')
+            text_parts.append(val)
             self._advance()
             consumed_count += 1
 
-        if consumed_count == 0 and not self._eof():
-            # Couldn't capture anything meaningful — advance by one token
+        if consumed_count == 0 and not self._eof() and not start_from:
             tok = self._advance()
             text_parts.append(tok.value)
 
@@ -881,6 +891,18 @@ class PseudoCParser:
             op_tok = self._advance()
             self._expect(TokenType.SEMICOLON)
             return IncDecStmt(op=op_tok.value, operand=lhs, prefix=False)
+
+        # ── Detect unknown multi-identifier statement ──
+        # If the next token is another IDENTIFIER (not =, not an operator, not ;),
+        # this is an unknown statement like "foo_unknown_statement abc def;".
+        # Capture the entire line as UnsupportedStmt instead of splitting.
+        if isinstance(lhs, IdentifierExpr) and self._peek_type() == TokenType.IDENTIFIER:
+            # Capture from the first identifier to the semicolon
+            return self._capture_unsupported_statement(
+                reason="unknown pseudo-C statement",
+                category="unknown_pseudoc_statement",
+                start_from=lhs.name,
+            )
 
         # -- 表达式语句 --
         self._expect(TokenType.SEMICOLON)

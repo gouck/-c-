@@ -359,4 +359,122 @@ def validate_headers(
                 )
                 fragments.append(fragment)
 
+        # ── After normal scanning: detect truncated / malformed statements ──
+        _check_truncated_statements(hpath, lines, fatal_errors, fragments)
+
     return fatal_errors, fragments
+
+
+def _check_truncated_statements(
+    hpath: str, lines: List[str],
+    fatal_errors: List[Diagnostic],
+    fragments: List[UnsupportedFragment],
+) -> None:
+    """Detect truncated or malformed statements that were not caught above.
+
+    These are fatal header errors — the file is syntactically broken.
+    """
+    fname = hpath
+    in_block_comment = False
+    in_struct = False
+    brace_depth = 0
+
+    for line_no, raw_line in enumerate(lines, 1):
+        line_idx = line_no - 1
+        stripped = raw_line.strip()
+
+        # Skip block comments
+        if in_block_comment:
+            if '*/' in raw_line:
+                in_block_comment = False
+            continue
+        if '/*' in raw_line and '*/' not in raw_line:
+            in_block_comment = True
+            continue
+        if '/*' in raw_line:
+            raw_line = re.sub(r'/\*.*?\*/', '', raw_line)
+
+        # Remove // comments
+        clean = _strip_comments(raw_line).strip()
+        if not clean or clean.startswith('#'):
+            continue
+
+        # Track struct/typedef context
+        if re.match(r'^\s*(typedef\s+)?struct\s', clean):
+            in_struct = True
+            brace_depth = clean.count('{') - clean.count('}')
+            continue
+        if in_struct:
+            brace_depth += clean.count('{') - clean.count('}')
+            if brace_depth <= 0:
+                in_struct = False
+            continue
+
+        # Detect truncated statement: line ends with identifier( but no ) and no {
+        # e.g., "illegal_func("
+        if re.match(r'^[A-Za-z_]\w*\s*\(\s*$', clean):
+            # Truncated function call / definition
+            diag = Diagnostic(
+                severity="error",
+                phase="Phase 1.1: Header Check",
+                error_code="E_HEADER_SYNTAX",
+                message=f".h 文件存在未闭合或截断语句：{clean}",
+                file=fname,
+                line=line_no,
+                column=1,
+                source_line=raw_line.rstrip(),
+                hint="语句括号未闭合，可能是编辑截断",
+            )
+            fatal_errors.append(diag)
+            fragments.append(UnsupportedFragment(
+                source_file=fname,
+                start_line=line_no,
+                end_line=line_no,
+                reason=".h 文件存在未闭合或截断语句",
+                original_text=raw_line.rstrip(),
+                category="truncated_statement",
+            ))
+            continue
+
+        # Detect unbalanced parentheses on a single line
+        open_parens = clean.count('(')
+        close_parens = clean.count(')')
+        if open_parens != close_parens and not clean.endswith('{'):
+            # Could be truncated; check if it looks like a statement start
+            if re.match(r'^[A-Za-z_]\w*\s*\(', clean):
+                diag = Diagnostic(
+                    severity="error",
+                    phase="Phase 1.1: Header Check",
+                    error_code="E_HEADER_SYNTAX",
+                    message=f".h 文件存在括号不匹配语句：{clean[:60]}",
+                    file=fname,
+                    line=line_no,
+                    column=1,
+                    source_line=raw_line.rstrip(),
+                    hint=f"开括号 {open_parens} 个，闭括号 {close_parens} 个",
+                )
+                fatal_errors.append(diag)
+                fragments.append(UnsupportedFragment(
+                    source_file=fname,
+                    start_line=line_no,
+                    end_line=line_no,
+                    reason=".h 文件存在括号不匹配语句",
+                    original_text=raw_line.rstrip(),
+                    category="truncated_statement",
+                ))
+
+    # ── Check for unmatched braces at end of file ──
+    total_open = sum(l.count('{') - l.count('}') for l in lines
+                     if not l.strip().startswith('#'))
+    if total_open != 0 and not in_struct:
+        diag = Diagnostic(
+            severity="error",
+            phase="Phase 1.1: Header Check",
+            error_code="E_HEADER_SYNTAX",
+            message=f".h 文件大括号不匹配（净开 {total_open} 个）",
+            file=fname,
+            line=len(lines),
+            column=1,
+            hint="可能存在未闭合的 struct/process/function 定义",
+        )
+        fatal_errors.append(diag)

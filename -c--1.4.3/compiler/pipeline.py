@@ -107,6 +107,11 @@ class CompilerPipeline:
         self.syntax_features: Dict[str, bool] = {}
         self.syntax_feature_configs: Dict[str, Dict[str, str]] = {}
 
+        # ── Error collection / diagnostic review ──
+        self.has_fatal_errors: bool = False
+        self._header_fatal_errors: List[Diagnostic] = []
+        self._collected_diagnostics: List[Diagnostic] = []
+
     # ==================================================================
     # Error log
     # ==================================================================
@@ -186,7 +191,13 @@ class CompilerPipeline:
     # ==================================================================
 
     def run(self) -> None:
-        """Execute all compilation phases in order."""
+        """Execute all compilation phases in order.
+
+        In error-collection mode: if a phase encounters fatal errors,
+        subsequent phases still run (best-effort) to collect .c diagnostics.
+        At the end, if any fatal error occurred, an error review package is
+        generated and CompilationError is raised.
+        """
         import traceback as _tb
 
         phases = [
@@ -201,29 +212,57 @@ class CompilerPipeline:
             ("Phase 6: Code generation", self._phase6_codegen),
         ]
 
-        try:
-            for name, phase_fn in phases:
-                if self.verbose:
-                    print(f"  [{name}] ...")
-                try:
-                    phase_fn()
-                except DiagnosticError as e:
-                    self._handle_diagnostic_error(e, name)
-                    raise CompilationError(str(e.diagnostic.message)) from e
-                except ParseError as e:
-                    self._handle_parse_error(e, name)
-                    raise CompilationError(str(e.message)) from e
-                except SyntaxError as e:
-                    self._handle_lex_error(e, name)
-                    raise CompilationError(str(e)) from e
-                except CompilationError:
-                    raise
-                except Exception as e:
-                    self._handle_unknown_exception(e, name)
-                    raise CompilationError(f"编译器内部错误：{e}") from e
-        except CompilationError as e:
-            print(f"\nCompilation aborted: {e}")
-            raise
+        current_phase = "Unknown"
+        final_error: Optional[str] = None
+        collected: list[tuple] = []  # (phase_name, exception_or_None)
+
+        for name, phase_fn in phases:
+            current_phase = name
+            if self.verbose:
+                print(f"  [{name}] ...")
+            try:
+                phase_fn()
+            except DiagnosticError as e:
+                self._handle_diagnostic_error(e, name)
+                collected.append((name, e))
+            except ParseError as e:
+                self._handle_parse_error(e, name)
+                collected.append((name, e))
+            except SyntaxError as e:
+                diag = self._handle_lex_error(e, name)
+                collected.append((name, e))
+            except CompilationError as e:
+                # Phase raised its own abort (e.g., duplicate definitions in parser)
+                # Record it but continue scanning if possible
+                collected.append((name, e))
+                self.has_fatal_errors = True
+            except Exception as e:
+                self._handle_unknown_exception(e, name)
+                collected.append((name, e))
+                # Unknown exceptions likely indicate structural issues; stop scanning
+                self.has_fatal_errors = True
+                break
+
+        # ── If header had fatal errors but lex/parse haven't run yet, try them ──
+        # (already handled above — each phase tries even after header errors)
+
+        current_phase = "Post-scan"
+
+        if self.has_fatal_errors or collected:
+            # ── Emit error review output ──
+            try:
+                err_dir = self._emit_error_review_output(current_phase)
+                print(f"编译失败，已生成错误审查目录：{err_dir}")
+            except Exception as review_err:
+                print(f"  (无法生成错误审查目录: {review_err})")
+
+            # ── Build final error message ──
+            parts = []
+            for ph, exc in collected:
+                parts.append(f"[{ph}] {exc}")
+            final_msg = f"编译失败：{len(collected)} 个阶段发生错误"
+            print(f"\nCompilation aborted: {final_msg}")
+            raise CompilationError(final_msg) from (collected[0][1] if collected else None)
 
         if hasattr(self, '_output_subdir'):
             print(f"\nOutput directory: {self._output_subdir}")
@@ -238,6 +277,7 @@ class CompilerPipeline:
         print()
         log_path = self._write_error_log(phase_name, d.message, [d], use_full=True)
         print(f"错误日志已生成：{log_path}", flush=True)
+        self._record_error_review_diag(d)
 
     def _handle_unknown_exception(self, e: Exception, phase_name: str) -> None:
         """Log an unknown internal exception with whatever context we have."""
@@ -257,6 +297,7 @@ class CompilerPipeline:
         log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
         print(f"错误日志已生成：{log_path}", flush=True)
         print("Compilation pipeline complete.")
+        self._record_error_review_diag(diag)
 
     def _handle_parse_error(self, e: "ParseError", phase_name: str) -> None:
         """Log a ParseError as E_PARSE with proper source location."""
@@ -281,41 +322,99 @@ class CompilerPipeline:
         print()
         log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
         print(f"错误日志已生成：{log_path}", flush=True)
+        self._record_error_review_diag(diag)
 
-    def _handle_lex_error(self, e: SyntaxError, phase_name: str) -> None:
+    def _handle_lex_error(self, e: SyntaxError, phase_name: str) -> Diagnostic:
         """Log a lexer SyntaxError as E_LEX with proper source location.
 
-        The error message format is expected to be:
-            "Unrecognised character 'X' at line N, column M"
+        Returns the normalized Diagnostic for use in CompilationError message.
         """
         import re as _re
         msg = str(e)
-        line_num = 0
-        col_num = 0
+        merged_line = 0
+        merged_col = 0
         # Parse "at line N, column M" from the error message
         m = _re.search(r'at line (\d+), column (\d+)', msg)
         if m:
-            line_num = int(m.group(1))
-            col_num = int(m.group(2))
+            merged_line = int(m.group(1))
+            merged_col = int(m.group(2))
+        # Extract just the core error (strip merged line info)
+        core_msg = _re.sub(r'\s+at line \d+, column \d+', '', msg).strip()
+
         diag = Diagnostic(
             severity="error",
             phase=phase_name,
             error_code="E_LEX",
-            message=f"词法错误：{msg}",
+            message=f"词法错误：{core_msg}",
             file="",
-            line=line_num,
-            column=col_num,
+            line=merged_line,
+            column=merged_col,
             hint="",
         )
         self._build_basename_map()
         self._normalize_diagnostic_location(diag)
-        # Fill source_line after normalization (file may have been resolved)
+        # Rewrite message with normalized location
+        if diag.file and diag.line > 0:
+            loc = f"{diag.file}:{diag.line}"
+            if diag.column > 0:
+                loc += f":{diag.column}"
+            diag.message = f"词法错误：{core_msg} at {loc}"
+        # Fill source_line after normalization
         if not diag.source_line and diag.file and diag.line > 0:
             diag.source_line = get_source_line(diag.file, diag.line)
         print(diag.format_full(), flush=True)
         print()
         log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
         print(f"错误日志已生成：{log_path}", flush=True)
+        # ── Register as unknown fragment ──
+        self._record_error_review_diag(diag)
+        self._register_unknown_fragment(
+            source_file=diag.file,
+            line=diag.line,
+            column=diag.column,
+            category="unknown_character",
+            original_text=diag.source_line or core_msg,
+            reason=f"词法无法识别字符：{core_msg}",
+            status="fatal",
+            marker=diag.column,
+        )
+        return diag
+
+    def _record_error_review_diag(self, d: "Diagnostic") -> None:
+        """Store a diagnostic for the error review output."""
+        if not hasattr(self, '_error_review_diagnostics'):
+            self._error_review_diagnostics: List[dict] = []
+        self._error_review_diagnostics.append({
+            'phase': d.phase,
+            'error_code': d.error_code,
+            'severity': d.severity,
+            'message': d.message,
+            'file': d.file,
+            'line': d.line,
+            'column': d.column,
+            'source_line': d.source_line,
+            'hint': d.hint,
+            'traceback_text': d.traceback_text,
+        })
+
+    def _register_unknown_fragment(
+        self, source_file: str = "", line: int = 0, column: int = 0,
+        category: str = "unknown", original_text: str = "",
+        reason: str = "", status: str = "fatal", marker: int = 0,
+    ) -> None:
+        """Register an unknown/unrecognized fragment for error review."""
+        if not hasattr(self, '_unknown_fragments'):
+            self._unknown_fragments: List[dict] = []
+        self._unknown_fragments.append({
+            'source_file': source_file,
+            'line': line,
+            'column': column,
+            'category': category,
+            'original_text': original_text,
+            'reason': reason,
+            'status': status,
+            'marker': marker,
+        })
 
     # ==================================================================
     # Phase 1 – Lexing (multi-file)
@@ -360,18 +459,41 @@ class CompilerPipeline:
         # Build a source line map: merged_line -> (source_file, source_line)
         self._source_line_map: Dict[int, tuple] = {}
         merged_line_num = 1
+
+        # ── Determine which .h files have fatal/unsupported fragments ──
+        bad_header_files: set = set()
+        bad_header_lines: dict = {}  # hpath -> set of line numbers to comment out
+        for d in (getattr(self, '_header_fatal_errors', []) or []):
+            if d.file:
+                bad_header_files.add(d.file)
+                bad_header_lines.setdefault(d.file, set()).add(d.line)
+        for frag in (getattr(self, 'unsupported_header_fragments', []) or []):
+            sf = getattr(frag, 'source_file', '')
+            if sf:
+                bad_header_files.add(sf)
+                for ln in range(getattr(frag, 'start_line', 0), getattr(frag, 'end_line', 0) + 1):
+                    bad_header_lines.setdefault(sf, set()).add(ln)
+
         for hf in self.h_files:
             with open(hf, "r", encoding="utf-8") as f:
                 text = f.read()
+            # If this .h has fatal/unsupported fragments, comment out bad lines
+            # so the parser doesn't choke on them, but keep valid lines (struct, enum, typedef)
+            is_bad = hf in bad_header_files
+            bad_lines_set = bad_header_lines.get(hf, set()) if is_bad else set()
+
             # Filter .h files for the pseudo-C lexer.
-            # Skip #directives and extern declarations.
-            # KEEP typedef (alias, struct, enum) for parsing.
-            # The name_validator header scanner reads the original file.
             filtered_lines: List[str] = []
-            in_brace = 0  # brace depth (struct/enum/typedef body)
-            for ln in text.split('\n'):
+            in_brace = 0
+            for line_idx, ln in enumerate(text.split('\n'), 1):
                 stripped = ln.lstrip()
                 in_brace += stripped.count('{') - stripped.count('}')
+
+                # If this line is in a bad range, comment it out
+                if line_idx in bad_lines_set:
+                    filtered_lines.append(f"/* @8m-skip: {stripped[:60]} */")
+                    continue
+
                 # Skip preprocessor lines
                 if stripped.startswith('#'):
                     continue
@@ -386,11 +508,10 @@ class CompilerPipeline:
             text = '\n'.join(filtered_lines)
             all_texts.append(f"/* @8m-file: {_os.path.basename(hf)} */\n{text}")
             # Count lines in this chunk (marker + filtered content)
-            num_lines = text.count('\n') + 2  # +1 for marker, +1 for text final
+            num_lines = text.count('\n') + 2
             fname = _os.path.basename(hf)
             for offset in range(num_lines):
                 if offset == 0:
-                    # marker line — no original source line
                     self._source_line_map[merged_line_num + offset] = (fname, 0)
                 else:
                     self._source_line_map[merged_line_num + offset] = (fname, offset)
@@ -435,26 +556,15 @@ class CompilerPipeline:
         if not self.h_files:
             return
         fatal_errors, fragments = validate_headers(self.h_files)
-        # Store fragments for codegen
+        # Always store fragments for codegen / error review
         self.unsupported_header_fragments = fragments
 
-        # Report fatal errors
-        if fatal_errors:
-            for d in fatal_errors:
-                print(d.format_full(), flush=True)
-                print()
-            log_path = self._write_error_log("Phase 1.1: Header Check",
-                "header 文件读取失败", fatal_errors)
-            print(f"错误日志已生成：{log_path}", flush=True)
-            msg = f"ERROR: {len(fatal_errors)} 个 header 文件读取失败"
-            raise CompilationError(msg)
-
-        # Report unsupported fragments as warnings
+        # ── ALWAYS process unsupported fragments FIRST, even if fatal errors exist ──
         if fragments:
+            self._write_unsupported_fragments_early()
             if self.verbose:
                 print(f"    Header check: {len(fragments)} unsupported statement(s) detected "
                       f"(will be preserved in generated_unsupported_header_fragments.h)")
-            # Build a summary report
             frag_report: List[str] = []
             for i, frag in enumerate(fragments, 1):
                 frag_report.append(
@@ -466,7 +576,6 @@ class CompilerPipeline:
                     f"    原始语句：\n"
                     f"{self._indent_text(frag.original_text, '        ')}"
                 )
-            # Write a dedicated warning log
             log_path = self._write_error_log(
                 "Phase 1.1: Header Check",
                 "header 文件包含不支持的语句（已原样保留）",
@@ -479,9 +588,30 @@ class CompilerPipeline:
                 for i, frag in enumerate(fragments, 1):
                     print(f"    [{i}] {frag.source_file}:{frag.start_line}-{frag.end_line}  "
                           f"{frag.category}: {frag.reason}")
-            # ── Write unsupported fragments file IMMEDIATELY ──
-            #    Do this now so it's available even if later phases fail.
-            self._write_unsupported_fragments_early()
+
+        # ── NOW check fatal errors ──
+        if fatal_errors:
+            for d in fatal_errors:
+                d.phase = d.phase or "Phase 1.1: Header Check"
+                print(d.format_full(), flush=True)
+                print()
+                self._record_error_review_diag(d)
+                self._register_unknown_fragment(
+                    source_file=d.file,
+                    line=d.line,
+                    column=d.column,
+                    category="header_syntax_error",
+                    original_text=d.source_line or d.message,
+                    reason=d.message,
+                    status="fatal",
+                    marker=d.column,
+                )
+            log_path = self._write_error_log("Phase 1.1: Header Check",
+                "header 文件读取失败或存在句法错误", fatal_errors)
+            print(f"错误日志已生成：{log_path}", flush=True)
+            # ── Flag as fatal but DO NOT raise — continue scanning .c files ──
+            self.has_fatal_errors = True
+            self._header_fatal_errors = fatal_errors
 
     def _write_unsupported_fragments_early(self) -> None:
         """Write generated_unsupported_header_fragments.h to output_dir immediately.
@@ -1013,6 +1143,9 @@ class CompilerPipeline:
 
         Uses _source_line_map (merged-line → (basename, original_line))
         and _basename_to_fullpath (basename → full path).
+
+        Only remaps if d.line is found in _source_line_map (merged line).
+        If not found, the location is already normalized.
         """
         if not hasattr(self, '_source_line_map') or not self._source_line_map:
             return
@@ -1020,6 +1153,10 @@ class CompilerPipeline:
         if merged_line <= 0:
             return
         if merged_line not in self._source_line_map:
+            # Line is not from the merged spec — already normalized
+            if d.file and d.line > 0:
+                if not d.source_line:
+                    d.source_line = get_source_line(d.file, d.line)
             return
         mapped_basename, orig_line = self._source_line_map[merged_line]
         if orig_line <= 0:
@@ -1128,6 +1265,8 @@ class CompilerPipeline:
     # ==================================================================
 
     def _phase3_semantic(self) -> None:
+        if self.translation_unit is None:
+            return  # Parse failed earlier
         builder = SymbolTableBuilder()
         self.symtab = builder.build(self.translation_unit)
         if self.verbose:
@@ -1148,7 +1287,22 @@ class CompilerPipeline:
             log_path = self._write_error_log("Phase 3: Semantic", "语义检查严重错误",
                                               checker.hard_errors)
             print(f"错误日志已生成：{log_path}", flush=True)
-            raise CompilationError(msg)
+            # ── Record each hard error for error review ──
+            for d in checker.hard_errors:
+                self._record_error_review_diag(d)
+                # Also register as unknown fragment
+                self._register_unknown_fragment(
+                    source_file=d.file,
+                    line=d.line,
+                    column=d.column,
+                    category="semantic_error",
+                    original_text=d.source_line or d.message,
+                    reason=d.message,
+                    status="fatal",
+                    marker=d.column,
+                )
+            # Flag as fatal but continue — allow error review to collect all
+            self.has_fatal_errors = True
 
     # ==================================================================
     # Phase 4 & 5 – 占位
@@ -1180,6 +1334,13 @@ class CompilerPipeline:
         print()
 
     def _phase6_codegen(self) -> None:
+        if self.translation_unit is None:
+            return  # Parse failed earlier
+        # Skip codegen if fatal errors were collected — error review handles output
+        if self.has_fatal_errors:
+            if self.verbose:
+                print("    (skipped — fatal errors present, see error review package)")
+            return
         import os as _os
 
         # ── unknown syntax check ──
@@ -1574,6 +1735,513 @@ class CompilerPipeline:
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(log_text)
         print(f"语义状态日志已生成：{log_path}", flush=True)
+
+    # ==================================================================
+    # Error review output — preserves all input sources on failure
+    # ==================================================================
+
+    def _emit_error_review_output(self, phase_name: str) -> str:
+        """Generate an error review directory with all input sources preserved.
+
+        Called when compilation fails at any phase. Copies all .c, .h, and .txt
+        input files into a structured error review directory along with
+        diagnostic logs.
+
+        Returns the path to the error review directory.
+        """
+        import os as _os
+        import hashlib as _hashlib
+        import json as _json
+        import datetime as _dt
+        import traceback as _tb
+
+        # ── Determine error output directory ──
+        base = self.output_dir.rstrip('/\\')
+        err_dir = base + "_err"
+        if _os.path.isdir(err_dir):
+            ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            err_dir = base + f"_err_{ts}"
+        _os.makedirs(err_dir, exist_ok=True)
+
+        src_dir = _os.path.join(err_dir, "src")
+        inc_dir = _os.path.join(err_dir, "include")
+        reg_dir = _os.path.join(err_dir, "reg")
+        diag_dir = _os.path.join(err_dir, "diagnostics")
+        for d in (src_dir, inc_dir, reg_dir, diag_dir):
+            _os.makedirs(d, exist_ok=True)
+
+        # ── Manifest entries ──
+        manifest: "list[dict]" = []
+
+        def _sha256(filepath: str) -> str:
+            try:
+                h = _hashlib.sha256()
+                with open(filepath, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                return h.hexdigest()
+            except Exception:
+                return ""
+
+        # ── Copy helper ──
+        def _copy_input(src_path: str, dest_dir: str, role: str) -> str:
+            """Copy a source file to dest_dir, handling name conflicts."""
+            if not _os.path.isfile(src_path):
+                return ""
+            basename = _os.path.basename(src_path)
+            dest_path = _os.path.join(dest_dir, basename)
+            # Handle conflicts
+            counter = 1
+            name, ext = _os.path.splitext(basename)
+            while _os.path.exists(dest_path):
+                counter += 1
+                dest_path = _os.path.join(dest_dir, f"{name}_{counter}{ext}")
+            # Copy
+            with open(src_path, "rb") as fsrc:
+                with open(dest_path, "wb") as fdst:
+                    fdst.write(fsrc.read())
+            # Line count
+            try:
+                with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+                    lc = sum(1 for _ in f)
+            except Exception:
+                lc = 0
+            manifest.append({
+                "original_path": _os.path.abspath(src_path),
+                "copied_path": _os.path.relpath(dest_path, err_dir),
+                "role": role,
+                "size": _os.path.getsize(src_path),
+                "sha256": _sha256(src_path),
+                "line_count": lc,
+            })
+            return dest_path
+
+        # ── Copy all input files ──
+        for cf in (getattr(self, 'c_files', []) or []):
+            _copy_input(cf, src_dir, "c")
+        for hf in (getattr(self, 'h_files', []) or []):
+            _copy_input(hf, inc_dir, "header")
+        for rp in (getattr(self, 'reg_paths', []) or []):
+            _copy_input(rp, reg_dir, "reg")
+
+        # ── Also copy spec_path if it's not in c_files ──
+        sp = getattr(self, 'spec_path', '') or ''
+        if sp and _os.path.isfile(sp) and sp not in (getattr(self, 'c_files', []) or []):
+            _copy_input(sp, src_dir, "spec")
+
+        # ── Copy unsupported fragments file if it exists ──
+        uf_path = _os.path.join(self.output_dir, "generated_unsupported_header_fragments.h")
+        if _os.path.isfile(uf_path):
+            _copy_input(uf_path, diag_dir, "unsupported_fragments_file")
+
+        # ── Write source manifest ──
+        manifest_path = _os.path.join(diag_dir, "source_manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            _json.dump({
+                "error_review_dir": _os.path.abspath(err_dir),
+                "phase": phase_name,
+                "timestamp": _dt.datetime.now().isoformat(),
+                "files": manifest,
+            }, f, indent=2, ensure_ascii=False)
+
+        # ── Write compile_error.log ──
+        error_log_content = self._build_error_review_log(phase_name)
+        error_log_path = _os.path.join(diag_dir, "compile_error.log")
+        with open(error_log_path, "w", encoding="utf-8") as f:
+            f.write(error_log_content)
+
+        # ── Write unknown_fragments.log ──
+        unknown_log = self._build_unknown_fragments_log()
+        unknown_path = _os.path.join(diag_dir, "unknown_fragments.log")
+        with open(unknown_path, "w", encoding="utf-8") as f:
+            f.write(unknown_log)
+
+        # ── Write unsupported_fragments.log ──
+        unsupported_log = self._build_unsupported_fragments_log()
+        unsupported_path = _os.path.join(diag_dir, "unsupported_fragments.log")
+        with open(unsupported_path, "w", encoding="utf-8") as f:
+            f.write(unsupported_log)
+
+        # ── Write source_index.log ──
+        source_index = self._build_source_index_log()
+        source_index_path = _os.path.join(diag_dir, "source_index.log")
+        with open(source_index_path, "w", encoding="utf-8") as f:
+            f.write(source_index)
+
+        # ══════════════════════════════════════════════════════════
+        # Extract and write failed_statements
+        # ══════════════════════════════════════════════════════════
+        from compiler.utils.diagnostics import extract_failed_statement
+
+        frag_dir = _os.path.join(err_dir, "failed_statements")
+        _os.makedirs(frag_dir, exist_ok=True)
+
+        failed_list: "list[dict]" = []
+        idx = [0]
+
+        def _add_failed(sf, ln, col, ec, cat, reason, phase, mode="auto", el=0):
+            idx[0] += 1
+            stmt_text, pointer = extract_failed_statement(sf, ln, col, mode=mode, end_line=el)
+            ext = 'hfrag' if (sf or '').endswith('.h') else ('rfrag' if (sf or '').endswith('.txt') else 'cfrag')
+            safe_name = _os.path.basename(sf).replace('.', '_') if sf else 'unknown'
+            safe_code = (ec or 'E').replace('/', '_').replace(' ', '_')
+            fname = f"{idx[0]:03d}_{safe_code}_{safe_name}_L{ln}.{ext}"
+            fpath = _os.path.join(frag_dir, fname)
+            with open(fpath, "w", encoding="utf-8") as ff:
+                ff.write(f"# 8M_FAILED_STATEMENT\n")
+                ff.write(f"phase: {phase}\n")
+                ff.write(f"error_code: {ec}\n")
+                ff.write(f"category: {cat}\n")
+                ff.write(f"source: {sf}:{ln}")
+                if col > 0:
+                    ff.write(f":{col}")
+                ff.write(f"\nreason: {reason}\n")
+                ff.write(f"fatal: true\n\n")
+                ff.write(f"----- original statement -----\n")
+                ff.write(stmt_text + '\n')
+                if pointer:
+                    ff.write(f"\n----- pointer -----\n")
+                    ff.write(pointer + '\n')
+            failed_list.append({
+                'index': idx[0], 'phase': phase, 'error_code': ec,
+                'category': cat, 'source_file': sf, 'line': ln, 'column': col,
+                'end_line': el if el > 0 else ln, 'reason': reason,
+                'statement_text': stmt_text, 'pointer_line': pointer,
+                'fragment_path': _os.path.relpath(fpath, err_dir), 'fatal': True,
+            })
+
+        # From diagnostics
+        for d in (getattr(self, '_error_review_diagnostics', []) or []):
+            sf = d.get('file', '') or ''
+            ln = d.get('line', 0) or 0
+            if not sf or not ln:
+                continue
+            col = d.get('column', 0) or 0
+            ec = d.get('error_code', 'E_UNKNOWN')
+            msg = d.get('message', '')
+            ph = d.get('phase', phase_name)
+            mode = "auto"
+            if 'E_LEX' in ec:
+                mode = "lexer_error"
+            elif 'E_PARSE' in ec:
+                mode = "parser_error"
+            elif 'E_HEADER' in ec:
+                mode = "header_syntax_error"
+            _add_failed(sf, ln, col, ec, ec.lower(), msg, ph, mode=mode)
+
+        # From unknown fragments
+        for uf in (getattr(self, '_unknown_fragments', []) or []):
+            sf = uf.get('source_file', '') or ''
+            ln = uf.get('line', 0) or 0
+            if not sf or not ln:
+                continue
+            col = uf.get('column', 0) or 0
+            cat = uf.get('category', 'unknown')
+            reason = uf.get('reason', '')
+            mode = "lexer_error" if "character" in cat else "auto"
+            _add_failed(sf, ln, col, cat, cat, reason, phase_name, mode=mode)
+
+        # From header unsupported fragments
+        for frag in (getattr(self, 'unsupported_header_fragments', []) or []):
+            sf = getattr(frag, 'source_file', '') or ''
+            sl = getattr(frag, 'start_line', 0) or 0
+            el = getattr(frag, 'end_line', 0) or 0
+            if not sf or not sl:
+                continue
+            cat = getattr(frag, 'category', 'unsupported_header_fragment')
+            reason = getattr(frag, 'reason', '')
+            _add_failed(sf, sl, 1, "E_HEADER_UNSUPPORTED", cat, reason, phase_name,
+                        mode="header_syntax_error", el=el)
+
+        # Write failed_statements.log
+        failed_log = self._build_failed_statements_log(failed_list)
+        with open(_os.path.join(diag_dir, "failed_statements.log"), "w", encoding="utf-8") as f:
+            f.write(failed_log)
+
+        # Write error_summary.log
+        summary_log = self._build_error_summary_log(phase_name, failed_list)
+        with open(_os.path.join(diag_dir, "error_summary.log"), "w", encoding="utf-8") as f:
+            f.write(summary_log)
+
+        return _os.path.abspath(err_dir)
+
+    def _build_error_review_log(self, phase_name: str) -> str:
+        """Build content for diagnostics/compile_error.log."""
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Error Review Diagnostic")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append(f"Phase     : {phase_name}")
+        lines.append(f"Status    : compilation failed")
+        lines.append("")
+
+        # Gather all diagnostic info
+        all_diags: List[dict] = getattr(self, '_error_review_diagnostics', []) or []
+
+        if all_diags:
+            lines.append("-" * 60)
+            lines.append(f" Total diagnostics: {len(all_diags)}")
+            lines.append("-" * 60)
+            for i, d in enumerate(all_diags, 1):
+                lines.append(f"\n[{i}]")
+                for key in ("phase", "error_code", "severity", "message",
+                            "file", "line", "column", "source_line", "hint",
+                            "traceback_text"):
+                    val = d.get(key, "")
+                    if val:
+                        lines.append(f"  {key:14s}: {val}")
+        else:
+            lines.append("(No diagnostic details captured)")
+
+        lines.append("")
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
+
+    def _build_unknown_fragments_log(self) -> str:
+        """Build content for diagnostics/unknown_fragments.log."""
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Unknown / Unrecognized Fragments")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append("")
+
+        # Use explicitly registered unknown fragments (E_LEX, semantic hard_errors, etc.)
+        registered = getattr(self, '_unknown_fragments', []) or []
+
+        if registered:
+            lines.append(f"Total unknown/unrecognized items: {len(registered)}")
+            lines.append("-" * 60)
+            for i, f in enumerate(registered, 1):
+                lines.append(f"\n[{i}] {f.get('category','?')}")
+                loc = f.get('source_file', '?') or '?'
+                if f.get('line'):
+                    loc += f":{f['line']}"
+                    if f.get('column'):
+                        loc += f":{f['column']}"
+                lines.append(f"    源位置：{loc}")
+                lines.append(f"    状态：{f.get('status','?')}")
+                lines.append(f"    原因：{f.get('reason','?')}")
+                text = f.get('original_text', '')
+                if text:
+                    lines.append(f"    原始源码：")
+                    for tl in text.split('\n'):
+                        lines.append(f"        {tl}")
+                    marker = f.get('marker', 0)
+                    if marker and marker > 0:
+                        lines.append(f"        {' ' * (marker - 1)}^")
+        else:
+            lines.append("(No unknown fragments detected)")
+
+        lines.append("")
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
+
+    def _build_unsupported_fragments_log(self) -> str:
+        """Build content for diagnostics/unsupported_fragments.log.
+
+        Focuses on hardware primitives not modeled and other known-but-unmodeled items.
+        """
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Known-but-Not-Modeled Items")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append("")
+
+        # Collect from semantic_status_records (hardware_primitive / comment_statement)
+        records = []
+        # Try to get from codegen if available
+        semantic = getattr(self, '_last_semantic_status_records', []) or []
+        for r in semantic:
+            if getattr(r, 'kind', '') in ('hardware_primitive', 'comment_statement'):
+                records.append({
+                    'name': getattr(r, 'name', '?'),
+                    'source_file': getattr(r, 'source_file', ''),
+                    'source_line': getattr(r, 'source_line', 0),
+                    'source_text': getattr(r, 'source_text', ''),
+                    'status': getattr(r, 'status', ''),
+                    'kind': getattr(r, 'kind', ''),
+                })
+
+        if records:
+            lines.append(f"Total known-but-not-modeled items: {len(records)}")
+            lines.append("-" * 60)
+            for i, r in enumerate(records, 1):
+                lines.append(f"\n[{i}]")
+                lines.append(f"  name        : {r.get('name','?')}")
+                lines.append(f"  kind        : {r.get('kind','?')}")
+                lines.append(f"  source_file : {r.get('source_file','?')}")
+                lines.append(f"  source_line : {r.get('source_line',0)}")
+                lines.append(f"  status      : {r.get('status','?')}")
+                text = r.get('source_text', '')
+                if text:
+                    lines.append(f"  original    : {text}")
+        else:
+            lines.append("(No known-but-not-modeled items recorded)")
+
+        lines.append("")
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
+
+    def _build_source_index_log(self) -> str:
+        """Build source_index.log — per-file error index."""
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Source File Problem Index")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append("")
+
+        # Gather all errors keyed by source file
+        file_errors: dict[str, list] = {}
+        diags = getattr(self, '_error_review_diagnostics', []) or []
+        for d in diags:
+            fpath = d.get('file', '') or '(unknown)'
+            file_errors.setdefault(fpath, []).append({
+                'code': d.get('error_code', 'E_UNKNOWN'),
+                'line': d.get('line', 0),
+                'column': d.get('column', 0),
+                'message': d.get('message', ''),
+                'source_line': d.get('source_line', ''),
+            })
+
+        unknown_frags = getattr(self, '_unknown_fragments', []) or []
+        for uf in unknown_frags:
+            fpath = uf.get('source_file', '') or '(unknown)'
+            file_errors.setdefault(fpath, []).append({
+                'code': uf.get('category', 'unknown'),
+                'line': uf.get('line', 0),
+                'column': uf.get('column', 0),
+                'message': uf.get('reason', ''),
+                'source_line': uf.get('original_text', ''),
+                'marker': uf.get('marker', 0),
+            })
+
+        # ── Header unsupported fragments ──
+        hdr_frags = getattr(self, 'unsupported_header_fragments', []) or []
+        for frag in hdr_frags:
+            fpath = getattr(frag, 'source_file', '') or '(unknown)'
+            sl = getattr(frag, 'start_line', 0)
+            el = getattr(frag, 'end_line', 0)
+            loc_line = f"{sl}-{el}" if el > sl else str(sl)
+            file_errors.setdefault(fpath, []).append({
+                'code': 'unsupported_header_fragment',
+                'line': sl,
+                'column': 0,
+                'message': f"{getattr(frag, 'reason', '')}，已输出到 generated_unsupported_header_fragments.h",
+                'source_line': getattr(frag, 'original_text', ''),
+                'marker': 0,
+                'location_note': loc_line,
+            })
+
+        if not file_errors:
+            lines.append("(No errors indexed)")
+            lines.append("")
+            lines.append("=" * 60)
+            return '\n'.join(lines) + '\n'
+
+        for fpath, errors in sorted(file_errors.items()):
+            lines.append(f"文件：{fpath}")
+            lines.append("-" * 40)
+            for err in errors:
+                loc = f"{fpath}"
+                ln = err.get('location_note', '')
+                if not ln and err.get('line'):
+                    ln = str(err['line'])
+                    if err.get('column'):
+                        ln += f":{err['column']}"
+                if ln:
+                    loc += f":{ln}"
+                lines.append(f"  [{err['code']}] {loc}")
+                if err.get('source_line'):
+                    raw_text = err['source_line']
+                    if '\n' in raw_text:
+                        for tl in raw_text.split('\n'):
+                            lines.append(f"      {tl}")
+                    else:
+                        lines.append(f"      {raw_text.rstrip()}")
+                    marker = err.get('marker', 0)
+                    if marker and marker > 0:
+                        lines.append(f"      {' ' * (marker - 1)}^")
+                lines.append(f"      原因：{err.get('message', '?')}")
+                lines.append("")
+            lines.append("")
+
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
+
+    def _build_failed_statements_log(self, failed_list: "list[dict]") -> str:
+        """Build content for diagnostics/failed_statements.log."""
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Failed Statements Report")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append(f"Total     : {len(failed_list)} failed statement(s)")
+        lines.append("")
+
+        for fs in failed_list:
+            lines.append("-" * 60)
+            lines.append(f"[{fs['index']}] {fs.get('error_code','?')} / {fs.get('category','?')}")
+            lines.append(f"阶段：{fs.get('phase','?')}")
+            lines.append(f"文件：{fs.get('source_file','?')}")
+            loc = f"{fs.get('line',0)}"
+            if fs.get('column', 0):
+                loc += f":{fs['column']}"
+            if fs.get('end_line', 0) > fs.get('line', 0):
+                loc += f"-{fs['end_line']}"
+            lines.append(f"位置：{loc}")
+            lines.append(f"原因：{fs.get('reason','?')}")
+            fp = fs.get('fragment_path', '')
+            if fp:
+                lines.append(f"片段：{fp}")
+            lines.append("")
+            lines.append("完整失败语句：")
+            text = fs.get('statement_text', '')
+            for tl in text.split('\n'):
+                lines.append(f"    {tl}")
+            ptr = fs.get('pointer_line', '')
+            if ptr:
+                lines.append(f"指针：")
+                lines.append(f"    {ptr}")
+            lines.append("")
+
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
+
+    def _build_error_summary_log(self, phase_name: str, failed_list: "list[dict]") -> str:
+        """Build content for diagnostics/error_summary.log."""
+        import datetime as _dt
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append(" 8m Compiler — Error Summary")
+        lines.append("=" * 60)
+        lines.append(f"Timestamp : {_dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+        lines.append(f"Phase     : {phase_name}")
+        lines.append(f"Status    : compilation failed")
+        lines.append(f"Failed statements : {len(failed_list)}")
+        lines.append("")
+
+        # Group by error code
+        by_code: dict[str, list] = {}
+        for fs in failed_list:
+            ec = fs.get('error_code', 'E_UNKNOWN')
+            by_code.setdefault(ec, []).append(fs)
+        for ec, items in sorted(by_code.items()):
+            lines.append(f"  {ec}: {len(items)} occurrence(s)")
+            for fs in items:
+                lines.append(f"    - {fs.get('source_file','?')}:{fs.get('line',0)}  {fs.get('reason','?')[:80]}")
+            lines.append("")
+
+        lines.append("=" * 60)
+        return '\n'.join(lines) + '\n'
 
     @staticmethod
     def _gen_common_header() -> str:
