@@ -1,0 +1,179 @@
+八米编译器 · 语法扩展文件格式 (.ext)
+
+每次编译时自动加载 source/ 目录下的所有 .ext 文件。
+一个 .ext 文件可以定义 **一个或多个** 语言扩展。
+
+═══════════════════════════════════════════
+
+文件格式（# 开头的行是注释）
+
+═══════════════════════════════════════════
+
+多个扩展之间用 --- 分隔（独占一行）。
+
+【完整示例文件 source/all_in_one.ext】
+
+# source/all_in_one.ext — 一个文件定义所有扩展模块
+# ──────────────────────────────────────────
+# 扩展 1：硬件原语 Flush
+# ──────────────────────────────────────────
+类型: hardware_primitive
+关键字: Flush
+语法: Flush portExpr;
+C模板: flush_port({port});
+描述: 冲刷指定端口的输出队列
+
+---
+# ──────────────────────────────────────────
+# 扩展 2：控制流语句 atomic 块
+# ──────────────────────────────────────────
+类型: statement
+关键字: atomic
+语法: atomic { ... }
+C模板: __atomic_begin(); {body} __atomic_end();
+描述: 原子操作块——块内指令不可被中断
+
+---
+# ──────────────────────────────────────────
+# 扩展 3：表达式操作符 ~>（位反转）
+# ──────────────────────────────────────────
+类型: expression
+操作符: ~>
+优先级: 12
+C模板: reverse_bits({left}, {right})
+描述: 对左操作数按右操作数指定的宽度进行位反转
+---
+# ──────────────────────────────────────────
+# 扩展 4：赋值语法添加
+# ──────────────────────────────────────────
+名称: bit_concat
+类型: syntax_feature
+语法: lhs[hi:lo] = { expr[hi:lo], N'b..., N'h..., ... };
+启用: true
+描述: 支持 Verilog 风格 bit 拼接、位切片、指定位宽常量
+---
+═══════════════════════════════════════════
+
+字段说明
+
+名称      — 扩展显示名称（可选，默认取文件名）
+类型      — statement / hardware_primitive / expression / syntax_feature
+关键字    — 触发词（statement 和 hardware_primitive 必填）
+操作符    — 触发符号（expression 必填）
+语法      — 伪C语法示例（仅用于文档/报警提示）
+优先级    — 操作符优先级，参考：
+            2=三元, 3=||, 4=&&, 5=|, 8===, 10=<<, 11=+, 12=*
+            （expression 必填）
+C模板     — 输出C代码模板，占位符：
+            {body}   — 花括号块体
+            {port}   — 端口表达式
+            {left}   — 左操作数
+            {right}  — 右操作数
+            {cond}   — 条件表达式
+            {expr}   — 通用表达式
+启用      — syntax_feature 专用，true/false 控制特性开关
+描述      — 可省略，报警时会打印
+
+═══════════════════════════════════════════
+
+syntax_feature 类型说明
+
+syntax_feature 用于控制语言级别的语法特性开关。
+与 statement/hardware_primitive/expression 不同，
+它不引入新的关键字或操作符，而是启用/禁用一组语法规则。
+
+支持的 syntax_feature：
+
+1. bit_concat — Verilog 风格 bit 拼接语法
+
+   语法：
+     test1[31:0] = {
+         testa[5:0], 2'b0, testb[5:0], 4'h0,
+         testc[5:0], testd[5:0], 2'h3
+     };
+
+   元素说明：
+   · N'b... — N-bit 二进制常量，如 2'b0（宽度=2, 值=0）
+   · N'h... — N-bit 十六进制常量，如 6'h3（宽度=6, 值=3）
+   · N'd... — N-bit 十进制常量，如 8'd58（宽度=8, 值=58）
+   · expr[hi:lo] — 位切片，如 testa[5:0]（宽度=hi-lo+1=6）
+   · {a, b, c} — 从左到右拼接，左边→高位，右边→低位
+
+   约束：
+   · 左边目标位宽必须等于右边拼接总位宽
+   · 总宽度 ≤ 64 bit
+   · 6'h3 按 6 bit 参与拼接（而非 4 bit）
+   · 8'd58 按 8 bit 参与拼接（而非按值自动推断）
+   · N'd value 超出 N bit 范围时报错（如 4'd16 报溢出）
+   · 未启用时使用该语法会打印警告
+
+   示例 .ext 文件（source/bit_concat.ext）：
+     名称: bit_concat
+     类型: syntax_feature
+     语法: lhs[hi:lo] = { expr[hi:lo], N'b..., N'h..., N'd..., ... };
+     启用: true
+     描述: 支持 Verilog 风格 bit 拼接、位切片、指定位宽二进制/十六进制/十进制常量
+
+═══════════════════════════════════════════
+
+external_function 类型说明
+
+external_function 用于声明外部算法函数。
+编译器只生成 extern 声明，不生成函数体实现。
+
+字段：
+  名称      — 函数名（如 hash1）
+  类型      — external_function
+  返回类型  — C 返回类型，默认 uint32_t
+  参数类型  — C 参数类型（单个类型会复用于所有参数），默认 uint32_t
+  启用      — true/false
+  描述      — 可选描述
+
+示例（hash1）：
+  名称: hash1
+  类型: external_function
+  启用: true
+  返回类型: uint32_t
+  参数类型: uint32_t
+  描述: 外部 hash 算法函数，编译器只生成 extern 声明，不生成函数体
+
+生成的 C 代码：
+  extern uint32_t hash1(uint32_t arg0);
+
+默认行为：
+  即使没有 ext 文件，hash1 也会自动识别为 external_function。
+  其他未定义的函数调用也会按相同规则生成 extern 声明。
+
+═══════════════════════════════════════════
+
+comment_statement 类型说明
+
+comment_statement 用于标记某类语句按原格式注释输出，
+不生成实际 C 行为代码。适用于硬件/表操作等非标准 C 语义语句。
+
+字段：
+  名称      — 扩展名称
+  类型      — comment_statement
+  关键字    — 匹配的语句关键字（如 update）
+  语法      — 语句语法示例
+  C模板     — 输出模板，支持 {raw} 占位符
+  启用      — true/false
+  描述      — 可选描述
+
+C模板占位符：
+  {raw}  — 原始伪代码语句文本
+
+示例（update）：
+  名称: update_table
+  类型: comment_statement
+  关键字: update
+  启用: true
+  语法: update <table_name> using <value_expr> at <address_expr>;
+  C模板: /* {raw} */
+  描述: 表更新/硬件表操作语句，按原格式注释输出
+
+生成的 C 代码（近似）：
+  /* update DsMac using newDsMacEntry at {giHashIdx, giLrnSubIdx}; */
+
+默认行为：
+  即使没有 ext 文件，update 语句也会自动按注释输出。

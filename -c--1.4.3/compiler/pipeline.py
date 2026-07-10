@@ -1757,10 +1757,10 @@ class CompilerPipeline:
 
         # ── Determine error output directory ──
         base = self.output_dir.rstrip('/\\')
-        err_dir = base + "_err"
+        err_dir = _os.path.join(base, "_err")
         if _os.path.isdir(err_dir):
             ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-            err_dir = base + f"_err_{ts}"
+            err_dir = _os.path.join(base, f"_err_{ts}")
         _os.makedirs(err_dir, exist_ok=True)
 
         src_dir = _os.path.join(err_dir, "src")
