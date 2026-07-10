@@ -352,6 +352,58 @@ class CCodeGenerator:
     # generate
     # ==================================================================
 
+    def _collect_known_user_symbols(self) -> None:
+        """Collect global variable names, enum member names, typedef names, and
+        struct names that should NOT be auto-declared as local variables.
+
+        Populates:
+            self._user_global_names  — global variable names from .h files
+            self._enum_member_names  — enum member names (standalone + typedef)
+            self._typedef_names      — typedef names
+            self._all_known_names    — union of all above
+        """
+        self._user_global_names: set[str] = set()
+        self._enum_member_names: set[str] = set()
+        self._typedef_names: set[str] = set()
+
+        # ── Collect from TranslationUnit ──
+        for g in getattr(self.ast, 'globals', []) or []:
+            self._user_global_names.add(g.name)
+        for e in getattr(self.ast, 'enums', []) or []:
+            for m in e.members:
+                self._enum_member_names.add(m.name)
+        for td in getattr(self.ast, 'typedefs', []) or []:
+            self._typedef_names.add(td.name)
+            if td.tag:
+                self._typedef_names.add(td.tag)
+            if td.kind == "enum":
+                for m in td.members:
+                    self._enum_member_names.add(m.name)
+        for s in getattr(self.ast, 'structs', []) or []:
+            self._typedef_names.add(s.name)  # struct names also known
+
+        # ── Collect from PseudoCModel (if different) ──
+        if hasattr(self.ast, 'model') and self.ast.model:
+            m = self.ast.model
+            for g in getattr(m, 'globals', []) or []:
+                self._user_global_names.add(g.name)
+            for e in getattr(m, 'enums', []) or []:
+                for em in e.members:
+                    self._enum_member_names.add(em.name)
+            for td in getattr(m, 'typedefs', []) or []:
+                self._typedef_names.add(td.name)
+                if td.tag:
+                    self._typedef_names.add(td.tag)
+                if td.kind == "enum":
+                    for em in td.members:
+                        self._enum_member_names.add(em.name)
+            for s in getattr(m, 'structs', []) or []:
+                self._typedef_names.add(s.name)
+
+        self._all_known_names = (
+            self._user_global_names | self._enum_member_names | self._typedef_names
+        )
+
     def _pre_scan_var_widths(self) -> None:
         """Pre-scan the entire AST to infer variable bit-widths from assignments.
         
@@ -637,6 +689,10 @@ class CCodeGenerator:
         }}
         cross_func_vars = {n for n in cross_func_vars if not self._is_register_name(n)}
 
+        # Exclude known user symbols (globals, enum members, typedefs, structs)
+        if hasattr(self, '_all_known_names'):
+            cross_func_vars -= self._all_known_names
+
         self._cross_func_vars = cross_func_vars
         return cross_func_vars
 
@@ -723,6 +779,7 @@ class CCodeGenerator:
             h_basenames: List of .h filenames to include (project mode).
         """
         self._pre_scan_var_widths()
+        self._collect_known_user_symbols()
 
         # Build typedef name set for _type_to_c resolution
         self._typedef_names: set[str] = set()
@@ -1086,6 +1143,9 @@ class CCodeGenerator:
             undeclared -= declared_in_body
             undeclared -= table_read_names
             undeclared = {n for n in undeclared if " " not in n}
+            # Filter out known user symbols (globals, enum members, typedefs)
+            if hasattr(self, '_all_known_names'):
+                undeclared -= self._all_known_names
 
         # egress special: PacketByte is an array, DsPort/DsDestPort are now GLOBAL
         if func.name == "egress":
@@ -1138,6 +1198,10 @@ class CCodeGenerator:
 
         # collect static variables
         static_vars = self._collect_static_vars(proc.body)
+        # Filter out known user symbols (globals, enum members, typedefs)
+        if hasattr(self, '_all_known_names'):
+            static_vars = {k: v for k, v in static_vars.items()
+                           if k not in self._all_known_names}
 
         # collect VarDeclStmt names (recursively)
         all_pvar_names: set[str] = set()
@@ -1154,6 +1218,9 @@ class CCodeGenerator:
             undeclared -= set(static_vars.keys())
             undeclared -= all_pvar_names
             undeclared = {n for n in undeclared if " " not in n}
+            # Filter out known user symbols (globals, enum members, typedefs)
+            if hasattr(self, '_all_known_names'):
+                undeclared -= self._all_known_names
 
         for vname in sorted(undeclared):
             if self._is_register_name(vname):
@@ -1364,6 +1431,9 @@ class CCodeGenerator:
                 declared.add(n)
             # Register names and aliases (should not be auto-declared as local vars)
             if self._is_register_name(n):
+                declared.add(n)
+            # Known user symbols: globals, enum members, typedef names, struct names
+            if hasattr(self, '_all_known_names') and n in self._all_known_names:
                 declared.add(n)
         # filter out multi-word identifiers (natural-language residue from hw primitives)
         names = {n for n in names if " " not in n}
@@ -2780,8 +2850,9 @@ class CCodeGenerator:
 
     def generate_user_types_h(self) -> str:
         """Generate 'generated_user_types.h' content."""
-        # Populate typedef names so _type_to_c works correctly
-        self._typedef_names = set()
+        # Populate known symbols and typedef names so _type_to_c works correctly
+        self._collect_known_user_symbols()
+        # Build typedef_map (alias → C type) for type resolution
         self._typedef_map = {}
         all_typedefs = []
         if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
@@ -2790,7 +2861,6 @@ class CCodeGenerator:
             for td in getattr(self.ast.model, 'typedefs', []) or []:
                 all_typedefs.append(td)
         for td in all_typedefs:
-            self._typedef_names.add(td.name)
             if td.kind == "alias":
                 ct = self._map_type_name(td.raw_type)
                 self._typedef_map[td.name] = ct
@@ -2857,7 +2927,7 @@ class CCodeGenerator:
     def generate_user_globals_c(self) -> str:
         """Generate 'generated_user_globals.c' content."""
         # Populate typedef names (same as generate_user_types_h)
-        self._typedef_names = set()
+        self._collect_known_user_symbols()
         self._typedef_map = {}
         all_typedefs = []
         if hasattr(self.ast, 'typedefs') and self.ast.typedefs:
@@ -2866,7 +2936,6 @@ class CCodeGenerator:
             for td in getattr(self.ast.model, 'typedefs', []) or []:
                 all_typedefs.append(td)
         for td in all_typedefs:
-            self._typedef_names.add(td.name)
             if td.kind == "alias":
                 ct = self._map_type_name(td.raw_type)
                 self._typedef_map[td.name] = ct
