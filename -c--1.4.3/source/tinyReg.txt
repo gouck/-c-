@@ -140,7 +140,7 @@ rldpEn	0	7	7	N	N	N	N	rldpEn register	1'b0
 rldpPrior	0	9	8	N	N	N	N	rldpPrior register	2'b0
 portWeight	0	11	10	N	N	N	N	portWeight register	2'b0
 vlanWeight	0	13	12	N	N	N	N	vlanWeight register	2'b0
-dscpWeight	0	15	14	N	N	N	N	DscpWeight register	2'b0
+dscpWeight	0	15	14	N	N	N	N	dscpWeight register	2'b0
 ip0AddrBit127To96	1	31	0	N	N	N	N	ip0AddrBit127To96 register	32'b0
 ip0AddrBit95To64	2	31	0	N	N	N	N	ip0AddrBit95To64 register	32'b0
 ip0AddrBit63To32	3	31	0	N	N	N	N	ip0AddrBit63To32 register	32'b0
