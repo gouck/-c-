@@ -352,6 +352,36 @@ def validate_c_keyword_conflicts(
             # Struct field names are checked by _scan_header_for_keywords
             # for .h files.  .c file structs are validated by the parser.
 
+        # ── A1b. Check enum names and member names ──
+        for edef in getattr(spec_ast, 'enums', []) or []:
+            if edef.name in _C_KEYWORDS:
+                errors.append(Diagnostic(
+                    severity="error",
+                    message=f"enum 名称与 C 关键字冲突：{edef.name}",
+                    file=getattr(edef, 'source_file', '') or source_file,
+                    line=getattr(edef, 'lineno', 0),
+                    column=getattr(edef, 'col_offset', 0),
+                ))
+            seen_members: set[str] = set()
+            for m in edef.members:
+                if m.name in _C_KEYWORDS:
+                    errors.append(Diagnostic(
+                        severity="error",
+                        message=f"enum 成员名与 C 关键字冲突：{m.name}",
+                        file=getattr(m, 'source_file', '') or source_file,
+                        line=getattr(m, 'lineno', 0),
+                        column=getattr(m, 'col_offset', 0),
+                    ))
+                if m.name in seen_members:
+                    errors.append(Diagnostic(
+                        severity="error",
+                        message=f"enum 成员重复：{m.name}（enum {edef.name}）",
+                        file=getattr(m, 'source_file', '') or source_file,
+                        line=getattr(m, 'lineno', 0),
+                        column=getattr(m, 'col_offset', 0),
+                    ))
+                seen_members.add(m.name)
+
         # ── A2. Walk all process/function bodies for auto-declared variables ──
         for proc in spec_ast.processes:
             _walk_ast_for_variable_names(proc, source_file, errors)

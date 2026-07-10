@@ -448,6 +448,26 @@ class StructDef:
 
 
 @dataclass
+class EnumMember:
+    """A single member of an enum definition."""
+    name: str
+    value: Optional["Expr"] = None  #  None means auto-increment
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
+
+
+@dataclass
+class EnumDecl:
+    """Enum type definition."""
+    name: str
+    members: List[EnumMember] = field(default_factory=list)
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
+
+
+@dataclass
 class ParamDecl:
     """Function / process parameter declaration."""
     name: str
@@ -486,6 +506,7 @@ class PseudoCModel:
     functions: List[FunctionDef] = field(default_factory=list)
     globals: List[GlobalVarDecl] = field(default_factory=list)
     structs: List[StructDef] = field(default_factory=list)
+    enums: List[EnumDecl] = field(default_factory=list)
 
 
 @dataclass
@@ -532,6 +553,7 @@ class TranslationUnit:
     reg_map: Optional[RegMapDef] = None
     globals: List[GlobalVarDecl] = field(default_factory=list)
     structs: List[StructDef] = field(default_factory=list)
+    enums: List[EnumDecl] = field(default_factory=list)
 
 
 @dataclass

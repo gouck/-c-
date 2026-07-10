@@ -29,6 +29,7 @@ from compiler.parser.ast_nodes import (
     # top-level
     GlobalVarDecl, StructDef, FieldDecl, ParamDecl,
     ProcessDef, FunctionDef, PseudoCModel,
+    EnumDecl, EnumMember,
 )
 
 
@@ -202,6 +203,7 @@ class PseudoCParser:
         functions: List[FunctionDef] = []
         globals: List[GlobalVarDecl] = []
         structs: List[StructDef] = []
+        enums: List[EnumDecl] = []
 
         while not self._eof():
             self._skip_newlines()
@@ -217,6 +219,8 @@ class PseudoCParser:
                     globals.append(g)
             elif tt == TokenType.STRUCT:
                 structs.append(self._parse_struct())
+            elif tt == TokenType.ENUM:
+                enums.append(self._parse_enum())
             elif tt == TokenType.PROCESS:
                 processes.append(self._parse_process())
             elif tt == TokenType.VOID or tt == TokenType.IDENTIFIER:
@@ -247,6 +251,7 @@ class PseudoCParser:
             functions=functions,
             globals=globals,
             structs=structs,
+            enums=enums,
         )
 
     def _try_parse_function(self) -> bool:
@@ -356,6 +361,42 @@ class PseudoCParser:
             self._advance()
         return StructDef(name=name_tok.value, fields=fields,
                          lineno=name_tok.line, col_offset=name_tok.column, source_file=self.source_file)
+
+    def _parse_enum(self) -> EnumDecl:
+        """enum Name { MEMBER [= expr], ... }  — with optional trailing comma/semicolon."""
+        enum_tok = self._expect(TokenType.ENUM)
+        name_tok = self._expect(TokenType.IDENTIFIER)
+        self._expect(TokenType.LBRACE)
+        self._skip_newlines()
+
+        members: List[EnumMember] = []
+        while not self._check(TokenType.RBRACE) and not self._eof():
+            self._skip_newlines()
+            if self._check(TokenType.RBRACE):
+                break
+            mem_tok = self._expect(TokenType.IDENTIFIER)
+            mem_value: Optional[Expr] = None
+            if self._check(TokenType.ASSIGN):
+                self._advance()
+                mem_value = self.parse_expression()
+            members.append(EnumMember(
+                name=mem_tok.value,
+                value=mem_value,
+                lineno=mem_tok.line, col_offset=mem_tok.column,
+                source_file=self.source_file,
+            ))
+            # Optional comma
+            if self._check(TokenType.COMMA):
+                self._advance()
+            self._skip_newlines()
+
+        self._expect(TokenType.RBRACE)
+        # Optional trailing semicolon
+        if self._check(TokenType.SEMICOLON):
+            self._advance()
+        return EnumDecl(name=name_tok.value, members=members,
+                        lineno=enum_tok.line, col_offset=enum_tok.column,
+                        source_file=self.source_file)
 
     # ==================================================================
     # Process

@@ -790,6 +790,10 @@ class CCodeGenerator:
                 # Generate struct instances (CtlAclQosLookup_t CtlAclQosLookup; etc.)
                 for sdef in self.ast.structs:
                     buf.append(f"{sdef.name}_t {sdef.name};")
+            # enums — only emitted inline for single-file mode
+            if hasattr(self.ast, 'enums') and self.ast.enums:
+                for edef in self.ast.enums:
+                    buf.extend(self._gen_enum(edef))
 
         # ---- collect all 表读取 entry variables across ALL functions/processes ----
         all_global_tables: "dict[str, str]" = {}  #  var_name → entry_type
@@ -908,6 +912,47 @@ class CCodeGenerator:
         lines.append(f"}} {sdef.name}_t;")
         lines.append("")
         return lines
+
+    # ==================================================================
+    # Enum generation
+    # ==================================================================
+
+    def _gen_enum(self, edef: "EnumDecl") -> List[str]:
+        """Generate typedef enum { ... } Name; from an EnumDecl AST node."""
+        lines: List[str] = []
+        lines.append("typedef enum")
+        lines.append("{")
+        auto_val = 0
+        for m in edef.members:
+            c_name = self._sanitize_enum_member(m.name)
+            if m.value is not None:
+                val_str = self._gen_expr(m.value)
+                lines.append(f"    {c_name} = {val_str},")
+                if isinstance(m.value, IntLiteral):
+                    auto_val = m.value.value + 1
+            else:
+                lines.append(f"    {c_name},")
+                auto_val += 1
+        lines.append(f"}} {edef.name};")
+        lines.append("")
+        return lines
+
+    @staticmethod
+    def _sanitize_enum_member(name: str) -> str:
+        """Sanitize an enum member name to valid C identifier.
+
+        Unlike _sanitise_c_name, this does NOT lowercase the first letter
+        (enum members conventionally use ALL_CAPS).  Only applies:
+          1. Digit prefix → add '_'
+          2. C keyword → add '__'
+        """
+        import re
+        s = re.sub(r'[^a-zA-Z0-9_]', '_', name)
+        if s and s[0].isdigit():
+            s = '_' + s
+        if s in _C_KEYWORDS:
+            s = '__' + s
+        return s
 
     # ==================================================================
     # 函数生成
@@ -2672,6 +2717,13 @@ class CCodeGenerator:
             for sdef in structs:
                 lines.append(f"extern {sdef.name}_t {sdef.name};")
             lines.append("")
+
+        # -- Enum type definitions --
+        enums = getattr(self.ast, 'enums', None) or []
+        if enums:
+            lines.append("/* Enum type definitions */")
+            for edef in enums:
+                lines.extend(self._gen_enum(edef))
 
         # -- Global variable extern declarations --
         globals_list = getattr(self.ast, 'globals', None) or []

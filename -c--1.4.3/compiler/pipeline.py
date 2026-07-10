@@ -543,6 +543,7 @@ class CompilerPipeline:
             reg_map=self.reg_map,
             globals=self.spec_ast.globals,
             structs=self.spec_ast.structs,
+            enums=getattr(self.spec_ast, 'enums', []),
         )
 
         # Build ProjectAST with SourceUnits
@@ -555,6 +556,7 @@ class CompilerPipeline:
                     reg_map=self.reg_map,
                     globals=pmodel.globals,
                     structs=pmodel.structs,
+                    enums=getattr(pmodel, 'enums', []),
                 )
                 self.source_units.append(SourceUnit(path=fpath, basename=basename, ast=tu))
         if not self.source_units:
@@ -937,12 +939,16 @@ class CompilerPipeline:
                     for attr in (r.name, r.full_name):
                         if attr.startswith('Ds') and len(attr) > 2:
                             known_ids.add(attr[2:])
-            # 加入伪代码 .h 中定义的结构体名和全局变量（实例）名
+            # 加入伪代码 .h 中定义的结构体名、enum 名、enum 成员名和全局变量（实例）名
             if self.spec_ast:
                 for s in self.spec_ast.structs:
                     known_ids.add(s.name)
                 for g in self.spec_ast.globals:
                     known_ids.add(g.name)
+                for edef in getattr(self.spec_ast, 'enums', []) or []:
+                    known_ids.add(edef.name)
+                    for m in edef.members:
+                        known_ids.add(m.name)
             truly_unknown_set -= known_ids
             if truly_unknown_set:
                 self._report_unknown_syntax(truly_unknown_set)

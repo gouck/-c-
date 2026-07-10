@@ -32,6 +32,7 @@ class TokenType(IntEnum):
     RETURN    = auto()
     STRUCT    = auto()
     BOOL      = auto()
+    ENUM      = auto()
     TABLE     = auto()
     DELAY     = auto()
     ENQUEUE   = auto()
@@ -118,6 +119,7 @@ _KEYWORDS: Dict[str, TokenType] = {
     "else":    TokenType.ELSE,
     "return":  TokenType.RETURN,
     "struct":  TokenType.STRUCT,
+    "enum":    TokenType.ENUM,
     "bool":    TokenType.BOOL,
     "table":   TokenType.TABLE,
     "delay":   TokenType.DELAY,
