@@ -1926,6 +1926,80 @@ source/error_text/keyword_header.h:12:10:
 
 所有错误均带 `文件:行:列` 信息。
 
+### 6.9 表 / 寄存器 / 字段存在性检查（Phase 3）
+
+编译器在语义分析阶段会检查伪 C 中引用的表名、寄存器名、字段名是否真实存在于 `tinyReg.txt` 或 `.h` 结构体定义中，避免拖到 C 生成或 GCC 阶段才报 `unknown member` / `unknown identifier`。
+
+#### 6.9.1 检查范围
+
+| 检查对象 | 示例 | 说明 |
+|---------|------|------|
+| 字段访问 | `DsPort.badField` | 检查 `badField` 是否在 `DsPort` 的 reg_map 字段列表中 |
+| 结构体字段访问 | `PI.badField` | 检查 `.h` 中定义的结构体 `PI` 是否包含该字段 |
+| 表 / 寄存器名 | `UnknownTable` | 检查表名或寄存器名是否存在于 reg_map |
+| table read | `UnknownTable Table[idx]` | 检查被读的表是否存在 |
+| table write (update) | `update UnknownTable using V at {addr}` | 检查被更新的表是否存在 |
+| bit slice 字段 | `DsPort.aft[1:0]` | 先检查 `aft` 字段是否存在，再检查位域范围是否合法 |
+
+#### 6.9.2 报错示例
+
+测试文件 `source/error_text/missing_reg_field.c`：
+
+```
+process missingRegFieldCheck() {
+    DsPort.badField = 0;
+    DsMacAing.valid = 1;
+    update UnknownTable using newEntry at {giHashIdx};
+}
+```
+
+编译输出：
+
+```
+source/error_text/missing_reg_field.c:21:12:
+  error: 字段不存在：DsPort.badField
+
+source/error_text/missing_reg_field.c:22:15:
+  error: 字段不存在：DsMacAing.valid
+
+source/error_text/missing_reg_field.c:23:12:
+  error: 寄存器/表不存在：UnknownTable
+```
+
+#### 6.9.3 日志记录
+
+每个错误都会：
+- 在控制台显示 `文件:行:列`
+- 写入 `compile_xxx_error.log`，格式如下：
+
+```
+[1] source/error_text/missing_reg_field.c:21:12:
+    error: 字段不存在：DsPort.badField
+
+[2] source/error_text/missing_reg_field.c:22:15:
+    error: 字段不存在：DsMacAing.valid
+
+[3] source/error_text/missing_reg_field.c:23:12:
+    error: 寄存器/表不存在：UnknownTable
+```
+
+#### 6.9.4 与别名 / 拼写的关系
+
+- 当前检查是**存在性检查**，不是自动纠错。
+- 如果使用旧名或拼写错误，会报字段/表不存在。
+- 源 `.h`、源伪 C、寄存器文件应使用**同一个源字段名**。
+- 例如 `.h` 中是 `12SubType`，伪 C 中也应使用 `PI.12SubType`，不要写 `PI.l2SubType`（后者在 header 中不存在）。
+
+#### 6.9.5 与其他检查的关系
+
+三个检查互补，覆盖不同维度的错误：
+
+| 检查 | Phase | 职责 |
+|------|-------|------|
+| `.h 文件合法性检查` | Phase 1.1 | 检查 `.h` 中不应出现的 DSL/硬件语句 |
+| **表 / 寄存器 / 字段存在性检查** | Phase 3 | 检查引用的表、寄存器、字段是否真实存在 |
+| `C 关键字冲突检查` | Phase 2.5 | 检查用户定义名是否与 C 关键字冲突 |
+
 
 ---
 
