@@ -34,7 +34,7 @@ from compiler.semantic.symbol_table import SymbolTable, SymbolTableBuilder
 from compiler.semantic.type_checker import analyze
 from compiler.codegen.cpp_reg_driver_gen import CRegDriverGenerator
 from compiler.codegen.c_codegen import CCodeGenerator
-from compiler.utils.diagnostics import Diagnostic, DiagnosticError
+from compiler.utils.diagnostics import Diagnostic, DiagnosticError, get_source_line
 
 
 # ======================================================================
@@ -224,6 +224,8 @@ class CompilerPipeline:
         """Log a DiagnosticError and write error log."""
         d = e.diagnostic
         d.phase = d.phase or phase_name
+        self._build_basename_map()
+        self._normalize_diagnostic_location(d)
         print(d.format_full(), flush=True)
         print()
         log_path = self._write_error_log(phase_name, d.message, [d], use_full=True)
@@ -240,6 +242,8 @@ class CompilerPipeline:
             hint="这是未被具体处理的内部异常，请查看 traceback 并提交给维护者。",
             traceback_text=_tb.format_exc(),
         )
+        self._build_basename_map()
+        self._normalize_diagnostic_location(diag)
         print(diag.format_full(), flush=True)
         print()
         log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
@@ -778,26 +782,54 @@ class CompilerPipeline:
             return (os.path.basename(self.c_files[0]), merged_line)
         return ("", merged_line)
 
+    def _normalize_diagnostic_location(self, d: "Diagnostic") -> None:
+        """Remap a Diagnostic's file/line to original source file coordinates.
+
+        Uses _source_line_map (merged-line → (basename, original_line))
+        and _basename_to_fullpath (basename → full path).
+        """
+        if not hasattr(self, '_source_line_map') or not self._source_line_map:
+            return
+        merged_line = d.line
+        if merged_line <= 0:
+            return
+        if merged_line not in self._source_line_map:
+            return
+        mapped_basename, orig_line = self._source_line_map[merged_line]
+        if orig_line <= 0:
+            return  # marker line, no source mapping
+        d.line = orig_line
+        # Resolve basename to full path
+        btp = getattr(self, '_basename_to_fullpath', {})
+        if mapped_basename in btp:
+            d.file = btp[mapped_basename]
+        elif mapped_basename and not d.file:
+            d.file = mapped_basename
+        # Fill source_line from original file if not already set
+        if not d.source_line and d.file and d.line > 0:
+            d.source_line = get_source_line(d.file, d.line)
+
+    def _build_basename_map(self) -> None:
+        """Build _basename_to_fullpath from known source files."""
+        btp: dict = {}
+        for fp in (getattr(self, 'c_files', []) or []) + (getattr(self, 'h_files', []) or []):
+            btp[os.path.basename(fp)] = fp
+        self._basename_to_fullpath = btp
+
     def _format_diagnostics(self, diags: list) -> str:
         """Format a list of Diagnostic objects with source location and context."""
         import os as _os2
+        self._build_basename_map()
         lines = []
-        # Try to read source files for context lines
         file_cache: dict = {}
         for d in diags:
+            # Normalize location first
+            self._normalize_diagnostic_location(d)
             fname = d.file
             line_no = d.line
-            # Resolve merged line to original file if needed
-            if not fname and line_no > 0 and hasattr(self, '_source_line_map'):
-                mapped = self._source_line_map.get(line_no)
-                if mapped:
-                    fname, line_no = mapped
-                    d.file = fname
-                    d.line = line_no
             # Read source line if not already set
             if not d.source_line and fname and line_no > 0:
                 if fname not in file_cache:
-                    # Try to find the file — match by full path or basename
                     for src_path in (self.c_files + self.h_files):
                         src_abs = _os2.path.abspath(src_path)
                         if (src_path == fname or _os2.path.basename(src_path) == fname
@@ -848,35 +880,21 @@ class CompilerPipeline:
         (i.e., .c files).  Diagnostics from header scanner and reg_map
         already carry correct original-file coordinates.
         """
+        self._build_basename_map()
         import os as _os3
         if not hasattr(self, '_source_line_map') or not self._source_line_map:
             return
-        # Build basename -> full_path for .c files only (those go through merge)
         c_basenames: set = set()
         c_full_paths: set = set()
         for fp in self.c_files:
             c_basenames.add(_os3.path.basename(fp))
             c_full_paths.add(_os3.path.abspath(fp))
         for d in diagnostics:
-            merged_line = d.line
-            if merged_line <= 0:
-                continue
-            # Only remap diagnostics whose file is a .c file (merged spec)
             diag_bn = _os3.path.basename(d.file) if d.file else ""
             diag_abs = _os3.path.abspath(d.file) if d.file else ""
             if diag_bn not in c_basenames and diag_abs not in c_full_paths:
                 continue  # reg_map or header scanner — already correct
-            key = merged_line
-            if key in self._source_line_map:
-                mapped_basename, orig_line = self._source_line_map[key]
-                if orig_line > 0:  # 0 means marker line, no mapping
-                    d.line = orig_line
-                    # Resolve basename to full path
-                    basename_to_full: Dict[str, str] = {}
-                    for fp in (self.c_files + self.h_files):
-                        basename_to_full[_os3.path.basename(fp)] = fp
-                    if mapped_basename in basename_to_full:
-                        d.file = basename_to_full[mapped_basename]
+            self._normalize_diagnostic_location(d)
                     # Keep column unchanged (from original token position)
 
     # ==================================================================
@@ -895,6 +913,8 @@ class CompilerPipeline:
                   f"{len(checker.hard_errors)} hard, {len(checker.warnings)} warnings")
 
         if checker.hard_errors:
+            # Remap merged-file line numbers to original source lines
+            self._remap_diagnostics(checker.hard_errors)
             # Resolve source locations and format diagnostics
             formatted = self._format_diagnostics(checker.hard_errors)
             msg = f"ERROR: 语义检查发现 {len(checker.hard_errors)} 个严重错误\n{formatted}"
