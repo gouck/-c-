@@ -1245,7 +1245,40 @@ class CCodeGenerator:
                 self._process_vars[vname] = vtype
             lines.append(self._indent("switch (_state) {"))
             self._indent_level += 1
-            lines.extend(self._gen_fsm_body(proc.body, static_vars))
+            # Unwrap outer while(1) if present
+            fsm_body = proc.body
+            pre_while_stmts: list = []
+            if (proc.body is not None and
+                    isinstance(proc.body, CompoundStmt)):
+                # Find the first while(1) at the top level
+                outer_idx = -1
+                for i, s in enumerate(proc.body.stmts):
+                    if (isinstance(s, WhileStmt) and s.cond is not None and
+                            isinstance(s.cond, IntLiteral) and
+                            s.cond.value == 1):
+                        outer_idx = i
+                        break
+                if outer_idx >= 0:
+                    pre_while_stmts = list(proc.body.stmts[:outer_idx])
+                    # Use the while(1) body as the FSM body
+                    outer_while = proc.body.stmts[outer_idx]
+                    fsm_body = outer_while.body
+                    # Prepend pre-while statements
+                    if pre_while_stmts and fsm_body is not None:
+                        if isinstance(fsm_body, CompoundStmt):
+                            fsm_body = CompoundStmt(
+                                stmts=pre_while_stmts + list(fsm_body.stmts))
+                        else:
+                            fsm_body = CompoundStmt(
+                                stmts=pre_while_stmts + [fsm_body])
+            # Build flat FSM states from the (unwrapped) process body
+            fsm_states = self._build_fsm_states(fsm_body)
+            for state_id, state_stmts in enumerate(fsm_states):
+                lines.append(self._indent(f"case {state_id}:", level=0))
+                self._indent_level += 1
+                for s in state_stmts:
+                    lines.append(self._indent(s))
+                self._indent_level -= 1
             self._indent_level -= 1
             lines.append(self._indent("}"))
         else:
@@ -1523,67 +1556,161 @@ class CCodeGenerator:
             if stmt.body:
                 self._walk_for_vars(stmt.body, vars_)
 
-    def _gen_fsm_body(self, stmt: Optional[Stmt], static_vars: Dict[str, str]) -> List[str]:
-        """Generate FSM case blocks for nested while loops."""
-        lines: List[str] = []
-        if stmt is None:
-            return lines
-        if isinstance(stmt, CompoundStmt):
-            for s in stmt.stmts:
-                lines.extend(self._gen_fsm_statement(s, static_vars))
-        else:
-            lines.extend(self._gen_fsm_statement(stmt, static_vars))
-        return lines
+    def _build_fsm_states(self, stmt: Optional[Stmt]) -> List[List[str]]:
+        """Flatten a process body with while loops into FSM states.
 
-    def _gen_fsm_statement(self, stmt: Stmt, static_vars: Dict[str, str]) -> List[str]:
-        lines: List[str] = []
-        if isinstance(stmt, WhileStmt):
-            state_id = self._fsm_state
-            self._fsm_state += 1
-            lines.append(self._indent(f"case {state_id}:", level=0))
-            self._indent_level += 1
-            if stmt.cond is not None:
-                cond_c = self._gen_expr(stmt.cond)
-                if cond_c == "1":
-                    # while(1) → run body, stay in same state
-                    if stmt.body is not None:
-                        lines.extend(self._gen_fsm_body(stmt.body, static_vars))
-                    # stay in this state
-                else:
-                    # while(cond) → check condition
-                    next_state = self._fsm_state
-                    lines.append(self._indent(f"if (!({cond_c})) {{ _state = {next_state}; break; }}"))
-                    self._fsm_state += 1
-                    if stmt.body is not None:
-                        if isinstance(stmt.body, CompoundStmt):
-                            for bs in stmt.body.stmts:
-                                lines.append(self._indent(self._gen_statement(bs)))
-                        else:
-                            lines.append(self._indent(self._gen_statement(stmt.body)))
-                    lines.append(self._indent(f"break; /* stay in state {state_id} next tick */"))
-            # store the state transition
-            self._indent_level -= 1
-            return lines
+        Each state is a list of C statement strings (no case labels).
+        The caller generates ``case N:`` around each state.
+
+        Approach:
+          1. Linearise the compound stmt, breaking at while boundaries.
+          2. A ``while (cond) { body }`` becomes two states:
+             state_check: if (!cond) goto after;  (falls through to body_state)
+             state_body:  body; break;
+          3. An ``if (cond) { ... while ... }`` becomes:
+             if (cond) { _state = while_check; }  (cond false → skip to next)
+             followed by the while states, then the after-while state.
+        """
+        if stmt is None:
+            return []
         if isinstance(stmt, CompoundStmt):
-            for s in stmt.stmts:
-                lines.extend(self._gen_fsm_statement(s, static_vars))
-            return lines
-        if isinstance(stmt, IfStmt):
-            cond_c = self._gen_expr(stmt.cond)
-            lines.append(self._indent(f"if ({cond_c}) {{"))
-            self._indent_level += 1
-            lines.extend(self._gen_fsm_body(stmt.then_stmt, static_vars))
-            self._indent_level -= 1
-            if stmt.else_stmt:
-                lines.append(self._indent("} else {"))
-                self._indent_level += 1
-                lines.extend(self._gen_fsm_body(stmt.else_stmt, static_vars))
-                self._indent_level -= 1
-            lines.append(self._indent("}"))
-            return lines
-        # default: just generate the statement
-        lines.append(self._indent(self._gen_statement(stmt)))
-        return lines
+            return self._linearise_fsm(stmt.stmts)
+        # Single statement — wrap in state 0
+        return [[self._gen_statement(stmt), "break;"]]
+
+    def _linearise_fsm(self, stmts: list) -> List[List[str]]:
+        """Linearise a list of statements into FSM states.
+
+        Scans for ``while`` and ``if (...) { ... while ... }`` patterns
+        and splits them into multiple states.
+        """
+        states: List[List[str]] = []   # output states
+        pending: List[str] = []         # lines for current "pre-while" state
+
+        i = 0
+        while i < len(stmts):
+            s = stmts[i]
+
+            if isinstance(s, WhileStmt):
+                # Flush pending as state
+                if pending:
+                    states.append(pending)
+                    pending = []
+                # Split the while into check + body states
+                w_states = self._while_to_fsm_states(s)
+                states.extend(w_states)
+                i += 1
+                continue
+
+            if isinstance(s, IfStmt) and self._has_while_inside(s):
+                # if (cond) { ... while(loop) { body } ... after }
+                cond_c = self._gen_expr(s.cond)
+                # Flush pending as state
+                if pending:
+                    states.append(pending)
+                    pending = []
+
+                # Split the then-branch
+                then_before, then_while, then_after = self._split_then_branch(s.then_stmt)
+
+                if then_while is not None:
+                    # Calculate where to jump when outer if condition is false
+                    # (skip: 1 pre-while state + 2 while states + 1 after state)
+                    skip_count = 0
+                    if then_before: skip_count += 1
+                    skip_count += 2  # while check + while body
+                    if then_after: skip_count += 1
+                    skip_target = len(states) + skip_count
+
+                    # State: check outer condition
+                    st_check: List[str] = []
+                    st_check.append(
+                        f"if (!({cond_c})) {{ _state = {skip_target}; break; }}")
+                    states.append(st_check)
+
+                    # Add pre-while statements from then-branch as state
+                    if then_before:
+                        st_pre: List[str] = []
+                        for bs in then_before:
+                            st_pre.append(self._gen_statement(bs))
+                        states.append(st_pre)
+
+                    # While states: check + body
+                    w_states = self._while_to_fsm_states(then_while)
+                    states.extend(w_states)
+
+                    # After-while statements from then-branch
+                    if then_after:
+                        st_after: List[str] = []
+                        for bs in then_after:
+                            st_after.append(self._gen_statement(bs))
+                        st_after.append("_state = 0;")
+                        st_after.append("break;")
+                        states.append(st_after)
+                else:
+                    pending.append(self._gen_statement(s))
+
+                i += 1
+                continue
+
+            # Plain statement — accumulate in pending
+            pending.append(self._gen_statement(s))
+            i += 1
+
+        # Flush remaining pending
+        if pending:
+            states.append(pending)
+
+        # Ensure every state ends with break or state transition
+        for st in states:
+            if st and not any("break;" in ln or "_state =" in ln or "return" in ln for ln in st):
+                st.append("break;")
+
+        return states
+
+    def _while_to_fsm_states(self, wstmt: "WhileStmt") -> List[List[str]]:
+        """Convert a while loop into FSM states: [check_state, body_state].
+
+        For ``while(1)``: check_state is empty (always runs), body is the loop.
+        For ``while(cond)``: check_state checks cond; body_state executes body.
+        """
+        cond_c = self._gen_expr(wstmt.cond) if wstmt.cond is not None else "1"
+        body_lines: List[str] = []
+        if wstmt.body is not None:
+            if isinstance(wstmt.body, CompoundStmt):
+                for bs in wstmt.body.stmts:
+                    body_lines.append(self._gen_statement(bs))
+            else:
+                body_lines.append(self._gen_statement(wstmt.body))
+
+        is_infinite = (wstmt.cond is not None and
+                       isinstance(wstmt.cond, IntLiteral) and
+                       wstmt.cond.value == 1)
+
+        if is_infinite:
+            # while(1) — body state only
+            return [[], body_lines + ["break;"]]
+        else:
+            # while(cond) — check_state + body_state
+            check_state: List[str] = [f"if (!({cond_c})) {{ _state += 2; break; }}"]
+            body_state: List[str] = body_lines + ["break;"]
+            return [check_state, body_state]
+
+    def _split_then_branch(self, then_stmt: Optional[Stmt]):
+        """Split a then-branch into (pre_while, while_stmt, post_while).
+
+        Returns (list_of_pre_stmts, WhileStmt_or_None, list_of_post_stmts).
+        """
+        if then_stmt is None:
+            return ([], None, [])
+        if isinstance(then_stmt, WhileStmt):
+            return ([], then_stmt, [])
+        if isinstance(then_stmt, CompoundStmt):
+            # Find the first WhileStmt
+            for i, s in enumerate(then_stmt.stmts):
+                if isinstance(s, WhileStmt):
+                    return (list(then_stmt.stmts[:i]), s, list(then_stmt.stmts[i+1:]))
+        return ([], None, [])
 
     # ==================================================================
     # Statement generation
