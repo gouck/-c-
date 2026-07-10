@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from compiler.parser.ast_nodes import (
+    EnumDecl,
+    EnumMember,
     FieldDecl,
     FunctionDef,
     GlobalVarDecl,
@@ -21,7 +23,10 @@ from compiler.parser.ast_nodes import (
     RegMapDef,
     StructDef,
     TranslationUnit,
+    TypedefDecl,
     Type,
+    BitVectorType,
+    StructType,
 )
 
 
@@ -234,6 +239,14 @@ class SymbolTableBuilder:
         for sdef in ast.structs:
             self._collect_struct(sdef)
 
+        # 2b. enum definitions + members
+        for edef in getattr(ast, 'enums', []) or []:
+            self._collect_enum(edef)
+
+        # 2c. typedef definitions (before globals — may be used as types)
+        for td in getattr(ast, 'typedefs', []) or []:
+            self._collect_typedef(td)
+
         # 3. global variables
         for gvar in ast.globals:
             self._collect_global_var(gvar)
@@ -290,6 +303,76 @@ class SymbolTableBuilder:
         self.global_scope.define(sym)
         for f in sdef.fields:
             self.global_scope.define_field(sdef.name, f)
+
+    def _collect_enum(self, edef: EnumDecl) -> None:
+        """Register an enum type and its members."""
+        self.global_scope.define(Symbol(
+            name=edef.name,
+            kind="enum",
+            decl=edef,
+            type=None,
+        ))
+        for m in edef.members:
+            self.global_scope.define(Symbol(
+                name=m.name,
+                kind="enum_member",
+                decl=m,
+                type=BitVectorType(width=32),
+            ))
+
+    def _collect_typedef(self, td: TypedefDecl) -> None:
+        """Register a typedef (alias, struct, or enum) and its members/fields."""
+        if td.kind == "alias":
+            # typedef uint32_t my_u32;
+            self.global_scope.define(Symbol(
+                name=td.name,
+                kind="typedef",
+                decl=td,
+                type=td.target_type if td.target_type else (
+                    StructType(name=td.raw_type) if td.raw_type else None
+                ),
+            ))
+        elif td.kind == "struct":
+            # typedef struct { ... } Foo;
+            self.global_scope.define(Symbol(
+                name=td.name,
+                kind="typedef_struct",
+                decl=td,
+                type=None,
+            ))
+            for f in td.fields:
+                self.global_scope.define_field(td.name, f)
+            if td.tag:
+                self.global_scope.define(Symbol(
+                    name=td.tag,
+                    kind="struct",
+                    decl=td,
+                    type=None,
+                ))
+                for f in td.fields:
+                    self.global_scope.define_field(td.tag, f)
+        elif td.kind == "enum":
+            # typedef enum { ... } Color;
+            self.global_scope.define(Symbol(
+                name=td.name,
+                kind="typedef_enum",
+                decl=td,
+                type=None,
+            ))
+            for m in td.members:
+                self.global_scope.define(Symbol(
+                    name=m.name,
+                    kind="enum_member",
+                    decl=m,
+                    type=BitVectorType(width=32),
+                ))
+            if td.tag:
+                self.global_scope.define(Symbol(
+                    name=td.tag,
+                    kind="enum",
+                    decl=td,
+                    type=None,
+                ))
 
     def _collect_global_var(self, gvar: GlobalVarDecl) -> None:
         """Register a global variable."""

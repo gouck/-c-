@@ -487,6 +487,9 @@ class TypeChecker:
             if sym is None:
                 self.errors.append(f"Undefined identifier '{expr.name}'.")
                 return None
+            # enum_member: an integral constant — return uint32
+            if sym.kind == "enum_member":
+                return BitVectorType(width=32)
             if sym.type is not None:
                 return sym.type
             if sym.bit_width is not None:
@@ -585,7 +588,6 @@ class TypeChecker:
                 reg_fields = self._get_reg_map_fields(parent)
                 if reg_fields is not None:
                     if expr.field not in reg_fields:
-                        # Skip codegen aliases like __static, __reserved, etc.
                         if not expr.field.startswith("__"):
                             self.hard_errors.append(
                                 self._make_diag(
@@ -594,12 +596,22 @@ class TypeChecker:
                     return None
                 # If parent looks like a register/table name but ISN'T in reg_map, flag it
                 if (parent.startswith("Ds") or parent.endswith("Ctl")) and not self._is_reg_map_name(parent):
-                    # Only flag if it's not a known struct/global from .h
                     pass  # Skip — could be a user struct, let the normal check handle it
 
                 fsym = self.symtab.lookup_field(parent, expr.field)
                 if fsym is None and self._local_scope is not None:
                     fsym = self._local_scope.lookup_field(parent, expr.field)
+                # If field not found directly, try resolving via parent's type
+                if fsym is None:
+                    parent_sym = self._lookup(parent)
+                    if parent_sym is not None and parent_sym.type is not None:
+                        type_name = None
+                        if isinstance(parent_sym.type, StructType):
+                            type_name = parent_sym.type.name
+                        if type_name:
+                            fsym = self.symtab.lookup_field(type_name, expr.field)
+                            if fsym is None and self._local_scope is not None:
+                                fsym = self._local_scope.lookup_field(type_name, expr.field)
                 if fsym is not None:
                     if fsym.type is not None:
                         return fsym.type
