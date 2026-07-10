@@ -24,7 +24,7 @@ from compiler.parser.ast_nodes import (
     AssignStmt, CompoundAssignStmt, IncDecStmt,
     TableReadStmt, TableWriteStmt, ExprStmt, VarDeclStmt,
     DelayStmt, EnqueueStmt, ReplaceStmt, InsertStmt, RemoveStmt,
-    SendStmt, ReturnStmt, BreakStmt,
+    SendStmt, ReturnStmt, BreakStmt, UnsupportedStmt,
     Stmt,
     # top-level
     GlobalVarDecl, StructDef, FieldDecl, ParamDecl,
@@ -41,9 +41,16 @@ class ParseError(Exception):
     """Error raised during parsing, with source location."""
 
     def __init__(self, message: str, token: Optional[Token] = None) -> None:
+        self.message = message
+        self.token = token
+        self.line = getattr(token, 'line', 0)
+        self.column = getattr(token, 'column', 0)
+        self.value = getattr(token, 'value', '')
+        sf = getattr(token, 'source_file', '') or getattr(token, 'file', '')
+        self.source_file = sf
         if token is not None:
-            loc = f" at line {token.line}, column {token.column}"
-            near = f" near {token.value!r}"
+            loc = f" at line {self.line}, column {self.column}"
+            near = f" near {self.value!r}"
         else:
             loc = ""
             near = ""
@@ -607,6 +614,7 @@ class PseudoCParser:
             return None
 
         tt = self._peek_type()
+        saved_pos = self.pos  # for rollback on unsupported stmt capture
 
         # -- block --
         if tt == TokenType.LBRACE:
@@ -654,15 +662,30 @@ class PseudoCParser:
             self._advance()
             return None
 
-        # -- hardware primitives --
+        # -- hardware primitives (degradable) --
         if tt in (TokenType.DELAY, TokenType.ENQUEUE, TokenType.REPLACE,
                    TokenType.INSERT, TokenType.REMOVE, TokenType.SEND,
                    TokenType.UPDATE):
-            return self._parse_hw_primitive()
+            try:
+                return self._parse_hw_primitive()
+            except ParseError as e:
+                # Degrade to UnsupportedStmt — capture the raw statement text
+                return self._capture_unsupported_statement(
+                    reason=f"hardware primitive not modeled: {e.message}",
+                    category="hardware_primitive",
+                )
 
         # -- variable declaration / assignment / 表读取 / expression --
         if tt == TokenType.IDENTIFIER:
-            return self._parse_ident_statement()
+            try:
+                return self._parse_ident_statement()
+            except ParseError:
+                # Degrade to UnsupportedStmt
+                self.pos = saved_pos
+                return self._capture_unsupported_statement(
+                    reason="unknown pseudo-C statement",
+                    category="unknown_statement",
+                )
 
         # -- prefix inc/dec  e.g. ++x; --
         if tt in (TokenType.INC, TokenType.DEC):
@@ -674,9 +697,93 @@ class PseudoCParser:
                               source_file=self.source_file)
 
         # -- expression statement (literal-starting, function call, etc.) --
-        expr = self.parse_expression()
-        self._expect(TokenType.SEMICOLON)
-        return ExprStmt(expr=expr)
+        try:
+            expr = self.parse_expression()
+            self._expect(TokenType.SEMICOLON)
+            return ExprStmt(expr=expr)
+        except ParseError:
+            self.pos = saved_pos
+            return self._capture_unsupported_statement(
+                reason="unknown pseudo-C statement",
+                category="unknown_statement",
+            )
+
+    # ==================================================================
+    # Unsupported statement capture
+    # ==================================================================
+
+    def _capture_unsupported_statement(
+        self, reason: str = "", category: str = "unknown_statement"
+    ) -> "UnsupportedStmt":
+        """Capture the current line(s) as an UnsupportedStmt.
+
+        Scans forward from current position to find a statement boundary
+        (semicolon, closing brace, or EOF) and captures the raw token text.
+        Does NOT consume tokens belonging to the next statement.
+        """
+        start_tok = self._peek()
+        line_no = start_tok.line if start_tok else 0
+        col_no = start_tok.column if start_tok else 0
+
+        # Collect raw text from tokens until statement boundary
+        text_parts: List[str] = []
+        brace_depth = 0
+        paren_depth = 0
+        consumed_count = 0
+        max_scan = 200  # safety limit
+
+        for _ in range(max_scan):
+            if self._eof():
+                break
+            tok = self._peek()
+
+            # Track nesting
+            if tok.type == TokenType.LBRACE:
+                brace_depth += 1
+            elif tok.type == TokenType.RBRACE:
+                brace_depth -= 1
+                if brace_depth < 0:
+                    break  # closing brace belongs to outer block
+            elif tok.type == TokenType.LPAREN:
+                paren_depth += 1
+            elif tok.type == TokenType.RPAREN:
+                paren_depth -= 1
+                if paren_depth < 0:
+                    paren_depth = 0  # clamp
+
+            # Statement boundary
+            if tok.type == TokenType.SEMICOLON and brace_depth <= 0 and paren_depth <= 0:
+                text_parts.append(tok.value)
+                self._advance()
+                consumed_count += 1
+                break
+            elif tok.type == TokenType.RBRACE and brace_depth < 0:
+                break
+            elif tok.type in (TokenType.EOF,):
+                break
+
+            # Capture this token
+            text_parts.append(tok.value)
+            self._advance()
+            consumed_count += 1
+
+        if consumed_count == 0 and not self._eof():
+            # Couldn't capture anything meaningful — advance by one token
+            tok = self._advance()
+            text_parts.append(tok.value)
+
+        raw_text = ''.join(text_parts).strip()
+        if not raw_text and start_tok:
+            raw_text = start_tok.value
+
+        return UnsupportedStmt(
+            original_text=raw_text,
+            reason=reason or "unknown pseudo-C statement",
+            category=category,
+            lineno=line_no,
+            col_offset=col_no,
+            source_file=self.source_file,
+        )
 
     # ==================================================================
     # Identifier-started statement (var_decl, table_read, assignment, etc.)

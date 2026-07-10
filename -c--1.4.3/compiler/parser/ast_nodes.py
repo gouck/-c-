@@ -391,12 +391,29 @@ class BreakStmt:
     pass
 
 
+@dataclass
+class UnsupportedStmt:
+    """A pseudo-C statement that cannot be translated but is preserved as a TODO comment.
+
+    These are degradable statements (unknown syntax, unimplemented primitives, etc.)
+    that do not prevent the rest of the AST from being parsed.
+    """
+    original_text: str            # 原始伪 C 文本（单行或多行）
+    reason: str = ""              # 为什么不支持（简短人类可读描述）
+    category: str = "unknown_statement"  # 分类标签
+    lineno: int = 0
+    col_offset: int = 0
+    source_file: str = ""
+    # Optional: if the statement was partially parsed
+    partial_ast: Optional[Any] = None
+
+
 Stmt = Union[
     CompoundStmt, WhileStmt, ForStmt, IfStmt, SwitchStmt, CaseStmt,
     AssignStmt, CompoundAssignStmt, IncDecStmt,
     TableReadStmt, TableWriteStmt, ExprStmt, VarDeclStmt,
     DelayStmt, EnqueueStmt, ReplaceStmt, InsertStmt, RemoveStmt,
-    SendStmt, ReturnStmt, BreakStmt,
+    SendStmt, ReturnStmt, BreakStmt, UnsupportedStmt,
 ]
 
 

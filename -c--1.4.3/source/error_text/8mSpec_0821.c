@@ -2,7 +2,7 @@
  * @Author: TSN-Compiler 91383@tsn.local
  * @Date: 2026-07-07 09:49:16
  * @LastEditors: TSN-Compiler 91383@tsn.local
- * @LastEditTime: 2026-07-08 15:25:57
+ * @LastEditTime: 2026-07-10 15:41:39
  * @FilePath: \-c--1.4.3\source\8mSpec_0821.c
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
@@ -551,27 +551,12 @@ void egress() {
 	}
 }
 
-/*
-** Wide concat test — DISABLED: old concat syntax, use designated init instead
-**
-process wideConcatTest() {
-	wcTableId2[2:0]   = 3'd5;
-	wcStpState[1:0]   = 2'd2;
-	wcVlanId[11:0]     = 12'd100;
-	wcAclLabel[5:0]    = 6'd10;
-	wcCtag[15:0]       = 16'd2000;
-	wcMacSa[47:0]      = 48'h000A_BBCC_DDEE;
-	wcKeyPortBmp[7:0]  = 8'h55;
-	wcCos[2:0]         = 3'd7;
-	wcL2SubType[7:0]   = 8'h88;
-	wcL2HdrProto[15:0] = 16'h0800;
-	wcMacDa[47:0]      = 48'hFFFF_EEEE_DDDD;
 
-	TcamAclQosMacKey[175:0] = {
-		wcTableId2[2:0], 1'h0, wcStpState[1:0], wcVlanId[11:0],
-		wcAclLabel[5:0], wcCtag[15:0], wcMacSa[47:0],
-		wcTableId2[2:0], 2'b0, wcKeyPortBmp[7:0],
-		wcCos[2:0], wcL2SubType[7:0], wcL2HdrProto[15:0], wcMacDa[47:0]
-	};
+
+process unsupportedCheck() {
+    DsPort.aft = 1;
+    update DsMacLrn using newDsMacEntry at {giHashIdx, giLrnSubIdx};
+    Enqueue PacketByte with updated header waiting for outgoing;
+    foo_unknown_statement abc def;
 }
-*/
+

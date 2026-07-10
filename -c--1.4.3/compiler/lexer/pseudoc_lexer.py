@@ -168,6 +168,7 @@ class Token:
     value: str
     line: int
     column: int
+    source_file: str = ""
 
 
 # ======================================================================
@@ -233,8 +234,9 @@ class PseudoCLexer:
         tokens = lexer.tokenize()   # → List[Token]  (ends with EOF)
     """
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, source_file: str = "") -> None:
         self.source: str = source
+        self.source_file: str = source_file
         self.pos: int = 0
         self.line: int = 1
         self.column: int = 1
@@ -266,7 +268,7 @@ class PseudoCLexer:
         return self._peek(0)
 
     def _make_token(self, ttype: TokenType, value: str, line: int, col: int) -> Token:
-        return Token(type=ttype, value=value, line=line, column=col)
+        return Token(type=ttype, value=value, line=line, column=col, source_file=self.source_file)
 
     # ------------------------------------------------------------------
     # Whitespace / newline / comment
@@ -565,6 +567,10 @@ class PseudoCLexer:
             if nl_token is not None:
                 tokens.append(nl_token)
                 continue
+
+            # -- EOF after whitespace skip --
+            if self.pos >= len(self.source):
+                break
 
             # -- numeric literal --
             num_token = self._try_scan_number()

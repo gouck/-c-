@@ -23,7 +23,7 @@ from typing import Dict, List, Optional
 from compiler.lexer.tab_lexer import TabLexer
 from compiler.lexer.pseudoc_lexer import PseudoCLexer, TokenType
 from compiler.parser.regmap_parser import RegMapParser
-from compiler.parser.pseudoc_parser import PseudoCParser
+from compiler.parser.pseudoc_parser import PseudoCParser, ParseError
 from compiler.parser.ast_nodes import TranslationUnit, PseudoCModel, RegMapDef, SourceUnit, ProjectAST, FieldAccessExpr
 
 
@@ -112,18 +112,20 @@ class CompilerPipeline:
     # ==================================================================
 
     def _write_error_log(self, phase: str, title: str,
-                         errors, use_full: bool = False) -> str:
+                         errors, use_full: bool = False,
+                         log_suffix: str = "error") -> str:
         """Write an error log file to output_dir and return the file path.
 
         errors can be List[str] or List[Diagnostic].
         If use_full=True, use to_log_entry_full for Diagnostic objects
         (includes traceback, hint, etc.).
+        log_suffix: appended before .log to distinguish log types (e.g., "warning").
         """
         import os as _os
         import datetime as _dt
 
-        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_name = f"compile_{ts}_error.log"
+        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        log_name = f"compile_{ts}_{log_suffix}.log"
         _os.makedirs(self.output_dir, exist_ok=True)
         log_path = _os.path.join(self.output_dir, log_name)
 
@@ -208,6 +210,12 @@ class CompilerPipeline:
                 except DiagnosticError as e:
                     self._handle_diagnostic_error(e, name)
                     raise CompilationError(str(e.diagnostic.message)) from e
+                except ParseError as e:
+                    self._handle_parse_error(e, name)
+                    raise CompilationError(str(e.message)) from e
+                except SyntaxError as e:
+                    self._handle_lex_error(e, name)
+                    raise CompilationError(str(e)) from e
                 except CompilationError:
                     raise
                 except Exception as e:
@@ -249,6 +257,65 @@ class CompilerPipeline:
         log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
         print(f"错误日志已生成：{log_path}", flush=True)
         print("Compilation pipeline complete.")
+
+    def _handle_parse_error(self, e: "ParseError", phase_name: str) -> None:
+        """Log a ParseError as E_PARSE with proper source location."""
+        # Build a diagnostic from the ParseError
+        diag = Diagnostic(
+            severity="error",
+            phase=phase_name,
+            error_code="E_PARSE",
+            message=e.message,
+            file=e.source_file or "",
+            line=e.line,
+            column=e.column,
+            hint="",
+        )
+        # Fill source_line from original file
+        if diag.file and diag.line > 0:
+            diag.source_line = get_source_line(diag.file, diag.line)
+        # Remap if the line is in the merged spec (source_file is empty)
+        self._build_basename_map()
+        self._normalize_diagnostic_location(diag)
+        print(diag.format_full(), flush=True)
+        print()
+        log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
+        print(f"错误日志已生成：{log_path}", flush=True)
+
+    def _handle_lex_error(self, e: SyntaxError, phase_name: str) -> None:
+        """Log a lexer SyntaxError as E_LEX with proper source location.
+
+        The error message format is expected to be:
+            "Unrecognised character 'X' at line N, column M"
+        """
+        import re as _re
+        msg = str(e)
+        line_num = 0
+        col_num = 0
+        # Parse "at line N, column M" from the error message
+        m = _re.search(r'at line (\d+), column (\d+)', msg)
+        if m:
+            line_num = int(m.group(1))
+            col_num = int(m.group(2))
+        diag = Diagnostic(
+            severity="error",
+            phase=phase_name,
+            error_code="E_LEX",
+            message=f"词法错误：{msg}",
+            file="",
+            line=line_num,
+            column=col_num,
+            hint="",
+        )
+        self._build_basename_map()
+        self._normalize_diagnostic_location(diag)
+        # Fill source_line after normalization (file may have been resolved)
+        if not diag.source_line and diag.file and diag.line > 0:
+            diag.source_line = get_source_line(diag.file, diag.line)
+        print(diag.format_full(), flush=True)
+        print()
+        log_path = self._write_error_log(phase_name, diag.message, [diag], use_full=True)
+        print(f"错误日志已生成：{log_path}", flush=True)
 
     # ==================================================================
     # Phase 1 – Lexing (multi-file)
@@ -356,20 +423,179 @@ class CompilerPipeline:
     # ==================================================================
 
     def _phase1_1_header_check(self) -> None:
-        """Validate .h header files for illegal DSL content."""
+        """Validate .h header files for illegal DSL content.
+
+        Unsupported statements (process, hardware primitives, register assignments,
+        bit concat, etc.) are extracted as UnsupportedFragments and saved for later
+        output to generated_unsupported_header_fragments.h.
+
+        Only truly fatal errors (file read failures) abort compilation.
+        """
         from compiler.semantic.header_validator import validate_headers
         if not self.h_files:
             return
-        errors = validate_headers(self.h_files)
-        if errors:
-            for d in errors:
+        fatal_errors, fragments = validate_headers(self.h_files)
+        # Store fragments for codegen
+        self.unsupported_header_fragments = fragments
+
+        # Report fatal errors
+        if fatal_errors:
+            for d in fatal_errors:
                 print(d.format_full(), flush=True)
                 print()
             log_path = self._write_error_log("Phase 1.1: Header Check",
-                "header 文件合法性检查失败", errors)
+                "header 文件读取失败", fatal_errors)
             print(f"错误日志已生成：{log_path}", flush=True)
-            msg = f"ERROR: {len(errors)} 个 header 文件检查失败"
+            msg = f"ERROR: {len(fatal_errors)} 个 header 文件读取失败"
             raise CompilationError(msg)
+
+        # Report unsupported fragments as warnings
+        if fragments:
+            if self.verbose:
+                print(f"    Header check: {len(fragments)} unsupported statement(s) detected "
+                      f"(will be preserved in generated_unsupported_header_fragments.h)")
+            # Build a summary report
+            frag_report: List[str] = []
+            for i, frag in enumerate(fragments, 1):
+                frag_report.append(
+                    f"[{i}] .h 不支持语句已原样输出\n"
+                    f"    源位置：{frag.source_file}:{frag.start_line}-{frag.end_line}\n"
+                    f"    类型：{frag.category}\n"
+                    f"    原因：{frag.reason}\n"
+                    f"    状态：not compiled, emitted as comment\n"
+                    f"    原始语句：\n"
+                    f"{self._indent_text(frag.original_text, '        ')}"
+                )
+            # Write a dedicated warning log
+            log_path = self._write_error_log(
+                "Phase 1.1: Header Check",
+                "header 文件包含不支持的语句（已原样保留）",
+                frag_report,
+                use_full=False,
+                log_suffix="unsupported_hdr",
+            )
+            print(f"Header 不支持语句报告：{log_path}", flush=True)
+            if self.verbose:
+                for i, frag in enumerate(fragments, 1):
+                    print(f"    [{i}] {frag.source_file}:{frag.start_line}-{frag.end_line}  "
+                          f"{frag.category}: {frag.reason}")
+            # ── Write unsupported fragments file IMMEDIATELY ──
+            #    Do this now so it's available even if later phases fail.
+            self._write_unsupported_fragments_early()
+
+    def _write_unsupported_fragments_early(self) -> None:
+        """Write generated_unsupported_header_fragments.h to output_dir immediately.
+
+        Called from _phase1_1_header_check so the file exists even if later
+        compilation phases fail.
+        """
+        import os as _os
+        fragments = getattr(self, 'unsupported_header_fragments', []) or []
+        if not fragments:
+            return
+        _os.makedirs(self.output_dir, exist_ok=True)
+        content = self._build_unsupported_fragments_content(fragments)
+        # Write to output_dir root
+        out_path = _os.path.join(self.output_dir, "generated_unsupported_header_fragments.h")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        if self.verbose:
+            print(f"    不支持语句文件：{out_path} ({len(fragments)} fragment(s))")
+
+    @staticmethod
+    def _indent_text(text: str, indent: str) -> str:
+        """Indent each line of text with the given prefix."""
+        return '\n'.join(indent + line for line in text.split('\n'))
+
+    @staticmethod
+    def _build_unsupported_fragments_content(fragments: list) -> str:
+        """Build the content string for generated_unsupported_header_fragments.h."""
+        lines: List[str] = []
+        lines.append("/*")
+        lines.append(" * ============================================================")
+        lines.append(" *  generated_unsupported_header_fragments.h")
+        lines.append(" *  Auto-generated by 8m Compiler")
+        lines.append(" *")
+        lines.append(" *  WARNING: This file contains statements found in .h files")
+        lines.append(" *  that are NOT supported by the 8m compiler. They have been")
+        lines.append(" *  preserved here as comments for manual review.")
+        lines.append(" *")
+        lines.append(" *  These statements were NOT compiled. You must manually")
+        lines.append(" *  migrate them to appropriate .c files if needed.")
+        lines.append(" * ============================================================")
+        lines.append(" */")
+        lines.append("")
+        lines.append("#ifndef _GENERATED_UNSUPPORTED_HEADER_FRAGMENTS_H_")
+        lines.append("#define _GENERATED_UNSUPPORTED_HEADER_FRAGMENTS_H_")
+        lines.append("")
+        lines.append("/*")
+        lines.append(" * This header is intentionally empty -- all content below is")
+        lines.append(" * inside slash-star comments and safe to #include.")
+        lines.append(" */")
+        lines.append("")
+        lines.append("#endif /* _GENERATED_UNSUPPORTED_HEADER_FRAGMENTS_H_ */")
+        lines.append("")
+        lines.append("")
+        lines.append("/*")
+        lines.append(" * ============================================================")
+        lines.append(" *  UNSUPPORTED HEADER STATEMENTS (not compiled)")
+        lines.append(" * ============================================================")
+        lines.append(" */")
+
+        for i, frag in enumerate(fragments, 1):
+            if hasattr(frag, 'to_dict'):
+                fd = frag.to_dict()
+            else:
+                fd = frag
+            sf = fd.get('source_file', '')
+            sl = fd.get('start_line', 0)
+            el = fd.get('end_line', 0)
+            reason = fd.get('reason', '')
+            cat = fd.get('category', 'unsupported_statement')
+            text = fd.get('original_text', '')
+            lines.append("")
+            lines.append("/*")
+            lines.append(f" * ---- Fragment [{i}] ----")
+            lines.append(f" * ============================================================")
+            lines.append(f" * 8M_UNSUPPORTED_HEADER_STATEMENT_BEGIN")
+            lines.append(f" * source   : {sf}:{sl}-{el}")
+            lines.append(f" * status   : not compiled, emitted as original text")
+            lines.append(f" * reason   : {reason}")
+            lines.append(f" * category : {cat}")
+            lines.append(f" * ============================================================")
+            for txt_line in text.split('\n'):
+                lines.append(f" {txt_line}")
+            lines.append(f" * ============================================================")
+            lines.append(f" * 8M_UNSUPPORTED_HEADER_STATEMENT_END")
+            lines.append(f" * ============================================================")
+            lines.append(" */")
+
+        lines.append("")
+        return '\n'.join(lines) + '\n'
+
+    def _gen_unsupported_fragments_file(self, out_subdir: str) -> None:
+        """Generate generated_unsupported_header_fragments.h in the build output.
+
+        Copies the early-written file into the build subdirectory for reference.
+        """
+        import os as _os
+        fragments = getattr(self, 'unsupported_header_fragments', []) or []
+        if not fragments:
+            return
+        content = self._build_unsupported_fragments_content(fragments)
+        # Write to build subdirectory root
+        out_path = _os.path.join(out_subdir, "generated_unsupported_header_fragments.h")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        # Also write to include/ if it exists
+        inc_dir = _os.path.join(out_subdir, "include")
+        if not _os.path.isdir(inc_dir):
+            _os.makedirs(inc_dir, exist_ok=True)
+        inc_path = _os.path.join(inc_dir, "generated_unsupported_header_fragments.h")
+        with open(inc_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        if self.verbose:
+            print(f"    {out_path} ({len(fragments)} unsupported fragment(s))")
 
     # ==================================================================
     # Phase 1.5 – Extensions
@@ -1052,6 +1278,9 @@ class CompilerPipeline:
         _os.makedirs(out_subdir, exist_ok=True)
         self._output_subdir = out_subdir
 
+        # ── generated_unsupported_header_fragments.h ──
+        self._gen_unsupported_fragments_file(out_subdir)
+
         # ── determine output names from source files ──
         reg_stems = [_file_stem(rp) for rp in self.reg_paths]
         drv_headers = [f"{rs}.h" for rs in reg_stems] if reg_stems else ["tinyReg.h"]
@@ -1222,8 +1451,94 @@ class CompilerPipeline:
                 for fn in sorted(src_files):
                     print(f"      {fn}")
 
+        # ── Collect and report unsupported pseudo-C statements ──
+        self._collect_and_report_unsupported_stmts(codegen, out_subdir)
+
         # ── Write semantic status log ──
         self._write_semantic_status_log(codegen, out_subdir)
+
+    def _collect_and_report_unsupported_stmts(self, codegen, out_subdir: str) -> None:
+        """Collect UnsupportedStmt nodes from AST and write an unsupported log."""
+        from compiler.parser.ast_nodes import UnsupportedStmt as US
+
+        all_unsupported: List[dict] = []
+
+        def _walk_stmts(stmts):
+            for s in (stmts or []):
+                if isinstance(s, US):
+                    all_unsupported.append({
+                        'source_file': s.source_file,
+                        'line': s.lineno,
+                        'column': s.col_offset,
+                        'category': s.category,
+                        'reason': s.reason,
+                        'original_text': s.original_text,
+                    })
+                # Recurse into compound statements
+                if hasattr(s, 'stmts'):
+                    _walk_stmts(getattr(s, 'stmts', []) or [])
+                if hasattr(s, 'then_stmt'):
+                    _walk_stmts([getattr(s, 'then_stmt', None)])
+                if hasattr(s, 'else_stmt'):
+                    _walk_stmts([getattr(s, 'else_stmt', None)])
+                if hasattr(s, 'body'):
+                    _walk_stmts([getattr(s, 'body', None)])
+                if hasattr(s, 'cases'):
+                    for c in (getattr(s, 'cases', []) or []):
+                        _walk_stmts(getattr(c, 'stmts', []) or [])
+
+        # Walk all processes and functions
+        if self.spec_ast:
+            for proc in self.spec_ast.processes:
+                _walk_stmts(proc.body.stmts if proc.body else [])
+            for func in self.spec_ast.functions:
+                _walk_stmts(func.body.stmts if func.body else [])
+
+        if not all_unsupported:
+            return
+
+        # Build report — differentiate hardware primitives vs unknown
+        hw_categories = {
+            "delay_primitive", "send_packet_primitive", "replace_primitive",
+            "insert_primitive", "remove_primitive", "enqueue_primitive",
+            "table_update_primitive", "hardware_primitive",
+        }
+        report: List[str] = []
+        for i, u in enumerate(all_unsupported, 1):
+            loc = u.get('source_file', '(unknown)')
+            if u.get('line'):
+                loc += f":{u['line']}"
+                if u.get('column'):
+                    loc += f":{u['column']}"
+            cat = u.get('category', 'unknown_statement')
+            if cat in hw_categories:
+                label = "已识别但未建模硬件原语"
+                status = "recognized hardware primitive, not modeled"
+            else:
+                label = "未知伪 C 语句"
+                status = "not translated, emitted as TODO comment"
+            report.append(
+                f"[{i}] {label}\n"
+                f"    源位置：{loc}\n"
+                f"    类型：{cat}\n"
+                f"    状态：{status}\n"
+                f"    输出位置：{out_subdir}\n"
+                f"    原始语句：\n"
+                f"{self._indent_text(u.get('original_text', ''), '        ')}"
+            )
+
+        log_path = self._write_error_log(
+            "Phase 6: Codegen",
+            "伪 C 语句处理报告（硬件原语未建模 + 未知语句）",
+            report,
+            use_full=False,
+            log_suffix="unsupported_stmts",
+        )
+        if self.verbose:
+            print(f"不支持的伪 C 语句报告：{log_path}")
+            for i, u in enumerate(all_unsupported, 1):
+                print(f"    [{i}] {u.get('source_file','?')}:{u.get('line',0)}  "
+                      f"{u.get('category','?')}")
 
     def _write_semantic_status_log(self, codegen, out_subdir: str) -> None:
         """Write semantic_status.log recording weak/placeholder semantics."""

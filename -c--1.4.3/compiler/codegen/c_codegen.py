@@ -19,10 +19,11 @@ from compiler.parser.ast_nodes import (
     AssignStmt, CompoundAssignStmt, IncDecStmt,
     TableReadStmt, TableWriteStmt, ExprStmt, VarDeclStmt,
     DelayStmt, EnqueueStmt, ReplaceStmt, InsertStmt, RemoveStmt,
-    SendStmt, ReturnStmt, BreakStmt,
+    SendStmt, ReturnStmt, BreakStmt, UnsupportedStmt,
     Stmt,
     FunctionDef, ProcessDef, StructDef, GlobalVarDecl,
     FieldDecl, TranslationUnit,
+    EnumDecl, EnumMember, TypedefDecl,
 )
 from compiler.semantic.symbol_table import SymbolTable
 from compiler.codegen.cpp_reg_driver_gen import _sanitise_c_name
@@ -1831,6 +1832,8 @@ class CCodeGenerator:
             return "break;"
         if isinstance(stmt, ExprStmt):
             return self._gen_expr(stmt.expr) + ";"
+        if isinstance(stmt, UnsupportedStmt):
+            return self._gen_unsupported(stmt)
         return "/* TODO: " + type(stmt).__name__ + " */;"
 
     # ------------------------------------------------------------------
@@ -2255,15 +2258,14 @@ class CCodeGenerator:
         )
 
     def _gen_table_write(self, stmt: TableWriteStmt) -> str:
-        """update Table using value at index — emit as comment (hardware operation)."""
-        # Use raw_text if available, else reconstruct from AST
+        """update Table using value at index — emit as TODO unsupported comment."""
         if stmt.raw_text:
-            result = f"/* {stmt.raw_text} */"
+            raw = stmt.raw_text
         else:
             actual_table = _TABLE_ALIASES.get(stmt.table_name, stmt.table_name)
             idx_str = self._gen_expr(stmt.index)
             val_str = self._gen_expr(stmt.value)
-            result = f"/* update {actual_table} using {val_str} at {idx_str}; */"
+            raw = f"update {actual_table} using {val_str} at {idx_str};"
         # Record semantic status
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="comment_statement",
@@ -2271,12 +2273,19 @@ class CCodeGenerator:
             source_file=getattr(stmt, 'source_file', '') or '',
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
-            source_text=stmt.raw_text or f"update {stmt.table_name} ...",
-            generated_code=result,
+            source_text=raw,
+            generated_code="",
             status="仅保留为注释；不执行真实表写入",
             user_action="如需行为模型，请手写 C 实现或扩展 compiler/codegen",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="table update primitive is not modeled",
+            category="table_update_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _gen_table_index(self, table_name: str, index_expr: Expr) -> str:
         """Generate a C expression for a table memory index.
@@ -2300,7 +2309,7 @@ class CCodeGenerator:
 
     def _gen_delay(self, stmt: DelayStmt) -> str:
         cycles_txt = self._gen_expr(stmt.cycles)
-        result = f"/* Delay( {cycles_txt} ); */"
+        raw = f"Delay({cycles_txt});"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive",
             name="Delay",
@@ -2308,11 +2317,18 @@ class CCodeGenerator:
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
             source_text=f"Delay({cycles_txt})",
-            generated_code=result,
+            generated_code="",
             status="仅保留为注释；不执行真实延迟",
             user_action="如需运行级仿真，请补充 delay 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="delay primitive is not modeled",
+            category="delay_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     # ------------------------------------------------------------------
     # 硬件原语
@@ -2323,7 +2339,7 @@ class CCodeGenerator:
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
         src = self._gen_expr(stmt.source)
-        result = f"/* Replace {target}[{fb}] to {target}[{tb}] using {src}; */"
+        raw = f"Replace {target}[{fb}] to {target}[{tb}] using {src};"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive",
             name="Replace",
@@ -2331,11 +2347,18 @@ class CCodeGenerator:
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
             source_text=f"Replace {target}[{fb}] to {target}[{tb}] using {src}",
-            generated_code=result,
+            generated_code="",
             status="仅保留为注释；不执行真实包修改",
             user_action="如需运行级仿真，请补充 replace_packet 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="replace packet primitive is not modeled",
+            category="replace_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _is_simple_lvalue(self, expr: Expr) -> bool:
         """Check if an expression can have its address taken."""
@@ -2361,64 +2384,93 @@ class CCodeGenerator:
         val = self._gen_expr(stmt.value)
         pos = self._gen_expr(stmt.position)
         target = self._gen_expr(stmt.target)
-        result = f"/* Insert {val} after {target}[{pos}]; */"
+        raw = f"Insert {val} after {target}[{pos}];"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive", name="Insert",
             source_file=getattr(stmt, 'source_file', '') or '',
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
             source_text=f"Insert {val} after {target}[{pos}]",
-            generated_code=result,
+            generated_code="",
             status="仅保留为注释；不执行真实包修改",
             user_action="如需运行级仿真，请补充 insert_packet 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="insert packet primitive is not modeled",
+            category="insert_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _gen_remove(self, stmt: RemoveStmt) -> str:
         target = self._gen_expr(stmt.target)
         fb = self._gen_expr(stmt.from_byte)
         tb = self._gen_expr(stmt.to_byte)
-        result = f"/* remove {target}[{fb}] ... {target}[{tb}]; */"
+        raw = f"remove {target}[{fb}] ... {target}[{tb}];"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive", name="remove",
             source_file=getattr(stmt, 'source_file', '') or '',
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
             source_text=f"remove {target}[{fb}] ... {target}[{tb}]",
-            generated_code=result,
+            generated_code="",
             status="仅保留为注释；不执行真实包修改",
             user_action="如需运行级仿真，请补充 remove_packet 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="remove packet primitive is not modeled",
+            category="remove_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _gen_enqueue(self, stmt: EnqueueStmt) -> str:
-        result = '/* Enqueue PacketByte with updated header waiting for outgoing; */'
+        expr_name = self._gen_expr(stmt.expr) if stmt.expr else "PacketByte"
+        raw = f"Enqueue {expr_name};"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive", name="Enqueue",
             source_file=getattr(stmt, 'source_file', '') or '',
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
-            source_text="Enqueue PacketByte with updated header waiting for outgoing",
-            generated_code=result,
+            source_text="Enqueue ...",
+            generated_code="",
             status="仅保留为注释；不执行真实入队",
             user_action="如需运行级仿真，请补充 enqueue_packet 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="enqueue primitive is not modeled",
+            category="enqueue_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _gen_send(self, stmt: SendStmt) -> str:
-        """Comment-only: send ... packet {...}; preserved as-is."""
-        result = '/* send packet { ... }; */'
+        """Comment-only: send ... packet {...}; preserved as TODO unsupported."""
+        raw = "send packet { ... };"
         self.semantic_status_records.append(SemanticStatusRecord(
             kind="hardware_primitive", name="send",
             source_file=getattr(stmt, 'source_file', '') or '',
             source_line=getattr(stmt, 'lineno', 0),
             source_col=getattr(stmt, 'col_offset', 0),
             source_text="send packet {...}",
-            generated_code=result,
+            generated_code="",
             status="仅保留为注释；不执行真实发送",
             user_action="如需运行级仿真，请补充 send_packet 行为模型",
         ))
-        return result
+        return self._gen_unsupported_comment(
+            original_text=raw,
+            reason="send packet primitive is not modeled",
+            category="send_packet_primitive",
+            source_file=getattr(stmt, 'source_file', '') or '',
+            lineno=getattr(stmt, 'lineno', 0),
+            col_offset=getattr(stmt, 'col_offset', 0),
+        )
 
     def _gen_send_packet_buffer(self, concat: "ConcatExpr") -> str:
         """Build a local uint8_t buffer from concat parts, then send_packet.
@@ -2526,6 +2578,101 @@ class CCodeGenerator:
         if stmt.expr:
             return f"return {self._gen_expr(stmt.expr)};"
         return "return;"
+
+    # ── Hardware primitive categories (known but not modeled) ──
+    _HW_PRIMITIVE_CATEGORIES = {
+        "delay_primitive",
+        "send_packet_primitive",
+        "replace_primitive",
+        "insert_primitive",
+        "remove_primitive",
+        "enqueue_primitive",
+        "table_update_primitive",
+        "hardware_primitive",
+    }
+
+    def _gen_hardware_not_modeled(
+        self, original_text: str, reason: str, category: str = "hardware_primitive",
+        source_file: str = "", lineno: int = 0, col_offset: int = 0
+    ) -> str:
+        """Generate HARDWARE_PRIMITIVE_NOT_MODELED comment block.
+
+        For recognized-but-unmodeled hardware primitives (Delay, send, update,
+        Enqueue, Replace, Insert, remove). These are NOT "unknown" — they are
+        known semantics that the compiler does not model in C.
+        """
+        safe_text = original_text.replace('*/', '*\\/').replace('/*', '/\\*')
+        source_loc = source_file or "(unknown)"
+        if lineno > 0:
+            source_loc += f":{lineno}"
+            if col_offset > 0:
+                source_loc += f":{col_offset}"
+
+        lines: List[str] = []
+        lines.append("/* HARDWARE_PRIMITIVE_NOT_MODELED")
+        lines.append(f" * source   : {source_loc}")
+        lines.append(f" * category : {category}")
+        lines.append(" * status   : recognized hardware primitive, not modeled")
+        lines.append(f" * reason   : {reason}")
+        lines.append(" * original :")
+        for txt_line in safe_text.split('\n'):
+            lines.append(f" *     {txt_line}")
+        lines.append(" */")
+        lines.append(";")
+        return '\n'.join(lines)
+
+    def _gen_unsupported_comment(
+        self, original_text: str, reason: str, category: str = "unknown_statement",
+        source_file: str = "", lineno: int = 0, col_offset: int = 0
+    ) -> str:
+        """Route to the correct comment format based on category.
+
+        - Hardware primitive categories → HARDWARE_PRIMITIVE_NOT_MODELED
+        - Unknown / truly unsupported → TODO_UNSUPPORTED_PSEUDOC_BEGIN
+        """
+        # Route hardware primitives to the NOT_MODELED format
+        if category in self._HW_PRIMITIVE_CATEGORIES:
+            return self._gen_hardware_not_modeled(
+                original_text=original_text,
+                reason=reason,
+                category=category,
+                source_file=source_file,
+                lineno=lineno,
+                col_offset=col_offset,
+            )
+
+        # Truly unknown → TODO_UNSUPPORTED_PSEUDOC
+        safe_text = original_text.replace('*/', '*\\/').replace('/*', '/\\*')
+        source_loc = source_file or "(unknown)"
+        if lineno > 0:
+            source_loc += f":{lineno}"
+            if col_offset > 0:
+                source_loc += f":{col_offset}"
+
+        lines = []
+        lines.append("/* TODO_UNSUPPORTED_PSEUDOC_BEGIN")
+        lines.append(f" * source : {source_loc}")
+        lines.append(" * status : not translated, emitted as TODO comment")
+        lines.append(f" * reason : {reason}")
+        lines.append(f" * category: {category}")
+        lines.append(" * original:")
+        for txt_line in safe_text.split('\n'):
+            lines.append(f" *     {txt_line}")
+        lines.append(" * TODO_UNSUPPORTED_PSEUDOC_END")
+        lines.append(" */")
+        lines.append(";")
+        return '\n'.join(lines)
+
+    def _gen_unsupported(self, stmt: "UnsupportedStmt") -> str:
+        """Generate a TODO comment block for an UnsupportedStmt AST node."""
+        return self._gen_unsupported_comment(
+            original_text=stmt.original_text,
+            reason=stmt.reason or "unknown pseudo-C statement",
+            category=stmt.category,
+            source_file=stmt.source_file or "",
+            lineno=stmt.lineno,
+            col_offset=stmt.col_offset,
+        )
 
     # ==================================================================
     # 表达式生成

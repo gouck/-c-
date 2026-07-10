@@ -12,3 +12,5 @@ void illegal_func(void) {
 }
 
 TcamKey[31:0] = { 16'h0, 16'h1 };
+
+illegal_func(
